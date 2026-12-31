@@ -7,10 +7,42 @@
 // Feeds you add yourself are fetched by this page, straight from the feed's
 // site or through your own relay (relay/worker.js). Backup → export/import
 // moves everything to another device.
+//
+// This file is the core: storage, the catalog, feeds, views, rendering, events.
+// The rest is in modules that import what they need from here:
+//   personal.js     For you, stories, mutes, tidy-up, highlights, swipe rounds, recap
+//   investigate.js  investigations with an AI assistant
+//   reading.js      reading time, paywall marks, translate, morning brief
+//   backup.js       export/import, automatic backups to a folder, sync between computers
+//   desktop.js      reading pane, background feeds, text size, app install, menus, palette
+//   ai.js, smart.js, extras.js, sync.js: no page code (AI calls, smart folders, scoring, merging)
 
-import { classify, smartInfo, wordCount, mediaKind, detectLang, LANGS, TOPICS, META } from './smart.js';
-import { newTaste, learn, tasteScore, clusterStories, BADGES, newBadges, drawRecap } from './extras.js';
-import { decodeVector, encodeVector, dot, embed as embedWith, embedText, EMBED_MODELS, askAI, askGrokLive, PROVIDERS, provider, listModels, startOpenRouterSignIn, finishOpenRouterSignIn } from './ai.js';
+import { classify, smartInfo, wordCount, mediaKind, LANGS, TOPICS, META } from './smart.js';
+import { newTaste } from './extras.js';
+import { SYNC_KEYS } from './sync.js';
+import { decodeVector, encodeVector, dot, embed as embedWith, embedText, EMBED_MODELS, askAI, PROVIDERS, provider, listModels, startOpenRouterSignIn, finishOpenRouterSignIn } from './ai.js';
+import {
+  applyHighlights, bump, checkBadges, exportHighlights, forYou, forYouSoon, highlightAction, highlightCount,
+  logEvent, muteVec, mutedIds, noteOpened, openMute, openTriage, recapData, recapImage, recapLineHTML,
+  renderHighlights, renderRecap, renderStories, stories, storiesSoon, storyUnread, teach, tidyAction,
+  tidyHTML, wireExtras
+} from './personal.js';
+import {
+  abState, abWrite, b64, device, eraseEverything, exportBackup, importBackup, importOPML, renderABSettings
+} from './backup.js';
+import {
+  foreignLang, morningBrief, morningHTML, notePaywall, paywalled, readMinutes, showReadTime, todayKey,
+  translateArticle, translateTo
+} from './reading.js';
+import {
+  askInv, closeInvestigation, initResizers, invAction, invById, invSidebarHTML, minimizeInvestigation,
+  openInvestigation, renderInv, saveInvs, startInvestigation
+} from './investigate.js';
+import {
+  PANE_MIN_WIDTH, applyReading, closeAa, digDeeper, feedPriority, initDesktop, listMode, openCmd,
+  paneOn, readSize, readerEmpty, renderAppInfo, savePrefetchPlan, showInReader, takePrefetched,
+  toggleNav
+} from './desktop.js';
 
 const PAGE = 60;
 const OWN_ITEMS_PER_FEED = 80;   // at most, per feed of your own
@@ -24,7 +56,7 @@ const OWN_KEEP_MIN = 20;          // …except a feed's newest 20 (quiet blogs s
 const DB_NAME = 'salareader';
 const KV = 'kv';
 const BODIES = 'bodies';
-const cache = new Map();
+export const cache = new Map();
 const dirty = new Set();
 let dbPromise = null;
 let useLocalStorage = false;
@@ -80,9 +112,11 @@ async function loadStore() {
 // Other open tabs of the reader hear about every save and reload those keys.
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('salareader') : null;
 let frozen = false;      // set while erasing or importing, so nothing writes old data back
+/** Stops all writes until the page reloads (after erasing or importing everything). */
+export function freezeStore() { frozen = true; }
 let warnedSaveFail = false;
 
-async function flush() {
+export async function flush() {
   if (typeof lazySaves !== 'undefined' && lazySaves.size) runLazySaves();
   clearTimeout(flushTimer);
   if (!dirty.size) return;
@@ -166,11 +200,11 @@ async function writeBodies(feedId, map) {
   bodyCache.set(feedId, map);
   await bodiesTx('readwrite', (os) => os.put(map, feedId)).catch((e) => { console.warn('Saving article text failed', e); saveFailed(); });
 }
-async function deleteBodies(feedId) {
+export async function deleteBodies(feedId) {
   bodyCache.delete(feedId);
   await bodiesTx('readwrite', (os) => os.delete(feedId)).catch(() => {});
 }
-async function clearBodies() {
+export async function clearBodies() {
   bodyCache.clear();
   await bodiesTx('readwrite', (os) => os.clear()).catch(() => {});
 }
@@ -193,10 +227,13 @@ function keepRecent(items) {
   return items.filter((it, k) => k < OWN_KEEP_MIN || it.d > cutoff).slice(0, OWN_ITEMS_PER_FEED);
 }
 
-const store = {
+// Called when something shared with your other computers changes (see syncSoon).
+let syncHook = null;
+export function setSyncHook(fn) { syncHook = fn; }
+export const store = {
   // structuredClone keeps the stored copy separate from objects the app keeps changing.
   get(key, fallback) { return cache.has(key) ? structuredClone(cache.get(key)) : fallback; },
-  set(key, value) { if (frozen) return; cache.set(key, structuredClone(value)); dirty.add(key); scheduleFlush(); },
+  set(key, value) { if (frozen) return; cache.set(key, structuredClone(value)); dirty.add(key); scheduleFlush(); if (SYNC_KEYS.includes(key)) syncHook?.(); },
   del(key) { if (frozen) return; cache.delete(key); dirty.add(key); scheduleFlush(); },
   keys() { return [...cache.keys()]; },
 };
@@ -205,7 +242,7 @@ const store = {
 const SHARED_RELAY = 'https://salareader-relay.jamal-akuna-matata.workers.dev';
 const DEFAULT_SETTINGS = { theme: 'auto', unreadOnly: true, mode: 'list', sort: 'newest', viewPrefs: {}, threshold: 0.4, aiModel: 'en', aiProvider: 'anthropic', keys: {}, models: {}, relayMode: 'shared', relay: '', relayToken: '', read: {} };
 
-const S = {
+export const S = {
   index: { feeds: [], items: [], updated: 0 },
   feeds: [],            // your subscriptions (catalog + your own)
   feedById: new Map(),
@@ -355,62 +392,62 @@ function loadExtras() {
 }
 // For diagnosing on your own device: open the reader with ?debug to inspect its state in the console.
 if (new URLSearchParams(location.search).has('debug')) window.__salareader = S;
-const saveSettings = () => store.set('settings', S.settings);
+export const saveSettings = () => store.set('settings', S.settings);
 // Saving copies the whole list; with many feeds that's costly, so saves of the
 // subscription list are gathered and done once, shortly after (and always before
 // the page closes or anything reads the stored copy).
 const lazySaves = new Map();
 let lazyTimer = 0;
 function runLazySaves() { clearTimeout(lazyTimer); lazyTimer = 0; for (const [k, get] of lazySaves) store.set(k, get()); lazySaves.clear(); }
-function saveSoon(key, get) { lazySaves.set(key, get); if (!lazyTimer) lazyTimer = setTimeout(runLazySaves, 800); }
-const saveSubs = () => saveSoon('subs', () => S.subs);
-const saveOwnFeed = (id) => { if (S.ownItems[id]) store.set('own:' + id, S.ownItems[id]); else store.del('own:' + id); };
-const ai = () => {
+export function saveSoon(key, get) { lazySaves.set(key, get); if (!lazyTimer) lazyTimer = setTimeout(runLazySaves, 800); }
+export const saveSubs = () => saveSoon('subs', () => S.subs);
+export const saveOwnFeed = (id) => { if (S.ownItems[id]) store.set('own:' + id, S.ownItems[id]); else store.del('own:' + id); };
+export const ai = () => {
   const p = provider(S.settings.aiProvider);
   return { p, key: S.settings.keys[p.id] || '', model: S.settings.models[p.id] || 'auto' };
 };
 
 // ---------- small helpers ----------
 
-const $ = (sel, root = document) => root.querySelector(sel);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const hash = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16).padStart(8, '0'); };
-const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+export const $ = (sel, root = document) => root.querySelector(sel);
+export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+export const hash = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16).padStart(8, '0'); };
+export const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+export const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
 /** A letter icon drawn on the device (no favicon service learns what you follow). */
-function avatar(f, big = false) {
+export function avatar(f, big = false) {
   const name = (f?.title || host(f?.url) || '?').replace(/^the\s+/i, '');
   const letter = (name.match(/[\p{L}\p{N}]/u)?.[0] || '?').toUpperCase();
   const hue = parseInt(hash(f?.url || name).slice(0, 4), 16) % 360;
   return `<span class="fav av${big ? ' big' : ''}" style="--h:${hue}" aria-hidden="true">${esc(letter)}</span>`;
 }
 /** Only web links: a feed's javascript: or data: "link" would otherwise run code here. */
-const safeUrl = (u, base) => { if (!u) return ''; try { const x = new URL(u, base); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; } };
-const isRead = (id) => id in S.read;
+export const safeUrl = (u, base) => { if (!u) return ''; try { const x = new URL(u, base); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; } };
+export const isRead = (id) => id in S.read;
 const inertParser = new DOMParser();
 /** Text of some HTML. Parsed into an inert document: nothing in it runs or loads. */
 const strip = (html) => { if (!/[<&]/.test(html)) return String(html ?? '').replace(/\s+/g, ' ').trim(); return (inertParser.parseFromString(String(html), 'text/html').body.textContent || '').replace(/\s+/g, ' ').trim(); };
 
-const agoText = (t) => (ago(t) === 'just now' ? 'just now' : `${ago(t)} ago`);
+export const agoText = (t) => (ago(t) === 'just now' ? 'just now' : `${ago(t)} ago`);
 
 /*
  * Dates and times: in the time zone chosen in Settings (the device's own by default),
  * on a 24-hour clock unless 12-hour is chosen.
  */
-const timeZone = () => (S.settings.timeZone && S.settings.timeZone !== 'auto' ? S.settings.timeZone : undefined);
-function fmtTime(t, opts = {}) {
+export const timeZone = () => (S.settings.timeZone && S.settings.timeZone !== 'auto' ? S.settings.timeZone : undefined);
+export function fmtTime(t, opts = {}) {
   const o = { ...opts, timeZone: timeZone() };
   if (o.hour || o.timeStyle) o.hourCycle = S.settings.clock12 ? 'h12' : 'h23';
   try { return new Date(t).toLocaleString(undefined, o); } catch { delete o.timeZone; return new Date(t).toLocaleString(undefined, o); }
 }
 /** "Dec 30, 2026, 16:07" */
-const fullTime = (t) => fmtTime(t, { dateStyle: 'medium', timeStyle: 'short' });
+export const fullTime = (t) => fmtTime(t, { dateStyle: 'medium', timeStyle: 'short' });
 /** The hour of the day (0–23) in that time zone. */
-function hourIn(t = Date.now()) {
+export function hourIn(t = Date.now()) {
   try { return +new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: timeZone() }).format(t) % 24; } catch { return new Date(t).getHours(); }
 }
 /** An hour of the day as text: "07:00", or "7 AM" on a 12-hour clock. */
-const hourText = (h) => (S.settings.clock12 ? `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}` : `${String(h).padStart(2, '0')}:00`);
+export const hourText = (h) => (S.settings.clock12 ? `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}` : `${String(h).padStart(2, '0')}:00`);
 
 /** Settings → Look: the time zone list (this device's first, then Kuwait and UTC, then every zone) and the clock. */
 function renderTimeSettings() {
@@ -428,7 +465,7 @@ function renderTimeSettings() {
   $('#clockSel').value = S.settings.clock12 ? '12' : '24';
 }
 
-function ago(t) {
+export function ago(t) {
   const s = (Date.now() - t) / 1000;
   if (s < 60) return 'just now';
   if (s < 3600) return `${Math.round(s / 60)} min`;
@@ -438,7 +475,7 @@ function ago(t) {
 }
 
 let toastTimer;
-function toast(msg, ms = 2600) {
+export function toast(msg, ms = 2600) {
   const el = $('#toast');
   el.textContent = msg;
   el.classList.add('show');
@@ -461,13 +498,14 @@ async function loadIndex(bust) {
     rebuild();
     return false;
   }
-  S.content = null;
+  S.contentDays = null;
   // First visit: start with every catalog feed (you can unsubscribe any).
   if (!S.subs && S.index.feeds.length) {
     S.subs = S.index.feeds.map((f) => ({ id: f.id, url: f.url, title: f.title, folder: f.folder || '' }));
     if (S.pendingOwn) S.subs.push(...S.pendingOwn.filter((o) => !S.subs.some((s) => s.url === o.url)));
     saveSubs();
     if (S.pendingOwn) { store.del('localFeeds'); S.pendingOwn = null; }
+    freshStart();
   }
   if (!S.index.missing && S.subs) {
     // A feed taken out of the catalog (or moved to another address there) keeps
@@ -491,19 +529,20 @@ async function loadIndex(bust) {
   return true;
 }
 
-const catalogByUrl = () => new Map(S.index.feeds.map((f) => [f.url, f]));
+export const catalogByUrl = () => new Map(S.index.feeds.map((f) => [f.url, f]));
 
 /** The folders a feed is in (like Google Reader and Feedly, a feed can be in several). */
-const RETIRED = '__retired';
+export const RETIRED = '__retired';
 /** Folders are open unless closed; Retired feeds starts closed. */
-const folderClosed = (name) => (name === RETIRED ? S.collapsed[name] !== false : !!S.collapsed[name]);
-function feedFolders(f) {
+// Retired feeds and the smart folder groups start closed; your own folders start open.
+export const folderClosed = (name) => (name === RETIRED || name.startsWith('__smart') ? S.collapsed[name] !== false : !!S.collapsed[name]);
+export function feedFolders(f) {
   if (f.retired) return [RETIRED];
   const list = [...new Set([f.folder || '', ...(f.folders || [])])];
   return list.length > 1 ? list.filter(Boolean) : list;
 }
 /** Adds folders to a subscription; true if anything changed. */
-function addFolders(sub, names) {
+export function addFolders(sub, names) {
   const have = new Set(feedFolders(sub));
   const add = names.filter((n) => n && !have.has(n));
   if (!add.length) return false;
@@ -526,7 +565,7 @@ function dedupeSubs() {
   return S.subs.length !== before;
 }
 
-function rebuild() {
+export function rebuild() {
   const catalog = catalogByUrl();
   if (dedupeSubs()) saveSubs();
   S.feeds = (S.subs || S.pendingOwn || []).map((s) => {
@@ -625,19 +664,28 @@ function buildSmart() {
   })();
 }
 
-async function feedContent(feedId) {
-  const feed = S.feedById.get(feedId);
-  if (feed?.own) return readBodies(feedId);
-  // One file with every catalog article, so the server can't tell which feeds you read.
-  S.content ??= fetch(`data/content.json?u=${S.index.updated}`).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
-  return S.content;
+/** An article's full text: your own feeds' from this browser; the catalog's from
+ *  the file for the day it came out (one file per day across every feed, so the
+ *  server can't tell which feeds you read). Each day's address only changes when
+ *  that day's articles do, so the browser keeps its copy. */
+async function itemHtml(it) {
+  if (!it) return undefined;
+  if (it.c != null) return it.c;
+  if (S.feedById.get(it.f)?.own) return (await readBodies(it.f))[it.id];
+  const day = new Date(it.d || 0).toISOString().slice(0, 10);
+  const hash = S.index.content?.[day];
+  if (!hash) return undefined;
+  S.contentDays ??= new Map();
+  const key = `${day}:${hash}`;
+  if (!S.contentDays.has(key)) S.contentDays.set(key, fetch(`data/days/${day}.json?h=${hash}`).then((r) => (r.ok ? r.json() : {})).catch(() => ({})));
+  return (await S.contentDays.get(key))[it.id];
 }
 
 // ---------- AI model choice: English (small) or multilingual ----------
 
-const modelKey = () => (S.settings.aiModel === 'multi' ? 'multi' : 'en');
+export const modelKey = () => (S.settings.aiModel === 'multi' ? 'multi' : 'en');
 /** Embeds with the model chosen in Settings. */
-const embed = (texts, onProgress, onEmbedded) => embedWith(texts, onProgress, modelKey(), onEmbedded);
+export const embed = (texts, onProgress, onEmbedded) => embedWith(texts, onProgress, modelKey(), onEmbedded);
 /** A topic's vector for the chosen model (en: qv, multi: qvm), or null until worked out. */
 const topicVec = (t) => { const a = modelKey() === 'multi' ? t.qvm : t.qv; return a ? Float32Array.from(a) : null; };
 /** Per-feed vector records: English ones are plain {id: b64}; others are tagged {_m, v}. */
@@ -670,7 +718,7 @@ async function setAIModel(key) {
   if (S.topics.length) { topicVectorsForModel().then(vectorsForTopics); loadVectors(); }
 }
 
-async function loadVectors() {
+export async function loadVectors() {
   if (S.vectorsState === 'ready' || S.vectorsState === 'loading') return S.vectorsPromise;
   S.vectorsState = 'loading';
   S.vectorsPromise = (async () => {
@@ -755,7 +803,7 @@ async function ensureVectors(items, onProgress, onEmbedded) {
 class NeedsRelay extends Error {}
 
 /** The relay this device uses: the shared one, your own, or none. */
-function relayUrl() {
+export function relayUrl() {
   if (S.settings.relayMode === 'off') return '';
   if (S.settings.relayMode === 'own') return S.settings.relay.trim().replace(/\/+$/, '');
   return SHARED_RELAY;
@@ -887,7 +935,7 @@ async function fetchFullArticle(it) {
   return html;
 }
 
-async function showFullArticle(article, btn) {
+async function showFullArticle(article, btn, { quiet = false, keep = '' } = {}) {
   const it = S.byId.get(article.dataset.id) || S.starred[article.dataset.id];
   const box = article.querySelector('[data-content]');
   if (!it || !box) return;
@@ -898,14 +946,16 @@ async function showFullArticle(article, btn) {
   btn.disabled = true; btn.textContent = '📄 Getting the article…';
   try {
     if (!fullArticles.has(it.id)) fullArticles.set(it.id, await fetchFullArticle(it));
-    box.innerHTML = sanitize(fullArticles.get(it.id), safeUrl(it.l) || location.href);
+    if (!article.isConnected) return;
+    // A link post keeps its comments line above the article.
+    box.innerHTML = (keep ? keep.replace('class="link-post"', 'class="link-post compact"') : '') + sanitize(fullArticles.get(it.id), safeUrl(it.l) || location.href);
     box.dataset.filled = '1';
     applyHighlights(box, it.id);
     showReadTime(article, box);
     btn.dataset.state = 'full'; btn.textContent = '📄 Feed version';
   } catch (e) {
     btn.textContent = '📄 Full article';
-    toast(e.message, 5000);
+    if (!quiet) toast(e.message, 5000);
   } finally { btn.disabled = false; }
 }
 
@@ -1017,7 +1067,7 @@ function discoverFeed(html, pageUrl) {
  * The address to fetch for a feed. Feedly saved YouTube channels as web
  * pages (youtube.com/playlist?list=UU…); YouTube has a real feed for each.
  */
-function fetchAddress(url) {
+export function fetchAddress(url) {
   try {
     const u = new URL(url);
     if (!/(^|\.)youtube\.com$/.test(u.hostname) || u.pathname.startsWith('/feeds/')) return url;
@@ -1079,7 +1129,7 @@ async function findNewAddress(feed, answer) {
 }
 
 /** The search words of a Google News search feed (old Google Reader-era or current address), else ''. */
-function googleNewsQuery(url) {
+export function googleNewsQuery(url) {
   try {
     const u = new URL(url);
     if (u.hostname !== 'news.google.com') return '';
@@ -1100,7 +1150,7 @@ function unwrapLink(link) {
 }
 
 /** The search words of a Bing News search feed (a news search added from Subscribe), else ''. */
-function bingNewsQuery(url) {
+export function bingNewsQuery(url) {
   try { const u = new URL(url); return /(^|\.)bing\.com$/.test(u.hostname) && u.pathname.startsWith('/news/search') ? u.searchParams.get('q') || '' : ''; } catch { return ''; }
 }
 
@@ -1125,10 +1175,10 @@ async function newsSearch(q, feed) {
 }
 
 /** Bing News has RSS for any search, and unlike Google it answers the relay. */
-const newsSearchUrl = (q) => `https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss`;
+export const newsSearchUrl = (q) => `https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss`;
 
 /** The subscription with this address as it is now (another tab may have replaced the list). */
-const liveSub = (url) => (S.subs || []).find((s) => s.url === url);
+export const liveSub = (url) => (S.subs || []).find((s) => s.url === url);
 
 /**
  * Fetches one of your own feeds and merges its new articles. With adding,
@@ -1204,7 +1254,7 @@ async function fetchFeedTextRetry(url, opts) {
   throw new Error("The news search didn't answer with results just now. It will be tried again.");
 }
 
-async function fetchOwnFeed(feed, xml, { adding = false } = {}) {
+export async function fetchOwnFeed(feed, xml, { adding = false } = {}) {
   let via = '';
   let movedTo = '';
   let parsed = null;
@@ -1333,7 +1383,7 @@ function deadVerdict(sub, now = Date.now()) {
   return now - sub.failSince >= DEAD_AFTER.down ? (kind === 'blocked' ? 'unreadable for a month' : 'down for a month') : null;
 }
 
-function noteFeedError(feed, e) {
+export function noteFeedError(feed, e) {
   const target = liveSub(feed.url);
   if (!target) return;
   const now = Date.now();
@@ -1358,7 +1408,7 @@ function noteFeedError(feed, e) {
 }
 
 /** Redraws Home after a background update, unless you're reading a briefing there. */
-function refreshHome() {
+export function refreshHome() {
   const brief = $('#brief');
   if ((brief && !brief.hidden) || S.morningBusy) { renderSidebar(); return; }
   render();
@@ -1404,13 +1454,15 @@ function fetchInterval(items) {
 }
 let ownRefreshing = null;
 let stopRefresh = false;
+/** Stops a feed refresh that's running (it must not write old data back). */
+export function haltRefresh() { stopRefresh = true; }
 
 /**
  * Fetches your own feeds that are due (or all of them with force), a few at
  * a time. Articles show up as each feed arrives. Only one open tab does
  * this at a time; the others get the results when it saves.
  */
-function refreshOwnFeeds({ force = false, wait = false, includeRetired = false } = {}) {
+export function refreshOwnFeeds({ force = false, wait = false, includeRetired = false } = {}) {
   // One run at a time; a request during a run runs again right after it.
   if (ownRefreshing) return ownRefreshing.then(() => refreshOwnFeeds({ force, wait, includeRetired }));
   const run = async () => {
@@ -1469,6 +1521,21 @@ function refreshOwnFeeds({ force = false, wait = false, includeRetired = false }
   return ownRefreshing;
 }
 
+/**
+ * First visit: two months of every catalog feed would greet you with a thousand
+ * unread. Only the last two days start unread (at least the newest 50); older
+ * articles are still there, under All with "All" instead of "Unread".
+ */
+function freshStart() {
+  const items = [...S.index.items].sort((a, b) => b.d - a.d);
+  if (items.length <= FRESH_MAX) return;
+  const cutoff = Date.now() - 2 * 864e5;
+  const t = Date.now();
+  items.forEach((it, i) => { if (i >= 50 && it.d < cutoff && !(it.id in S.read)) S.read[it.id] = t; });
+  store.set('read', S.read);
+}
+const FRESH_MAX = 200;
+
 function subscribeCatalog(c, folder) {
   S.subs ??= [];
   if (S.subs.some((s) => s.url === c.url)) return;
@@ -1479,7 +1546,7 @@ function subscribeCatalog(c, folder) {
 
 const addingNow = new Set();
 
-async function addFeed(url, folder) {
+export async function addFeed(url, folder) {
   url = url.trim();
   // A second Enter or click while the first is still fetching must not add it twice.
   if (addingNow.has(url)) throw new Error('Already adding this feed…');
@@ -1534,7 +1601,7 @@ async function addFeedOnce(url, folder) {
   return feed;
 }
 
-function unsubscribe(id) {
+export function unsubscribe(id) {
   const f = S.feedById.get(id);
   if (!f) return;
   S.subs = S.subs.filter((s) => s.url !== f.url);
@@ -1556,7 +1623,7 @@ function scheduleCounts() {
   countsTimer = setTimeout(() => { renderSidebar(); renderHeaderCounts(); updateTitle(); }, 150);
 }
 
-function markRead(id, read = true) {
+export function markRead(id, read = true) {
   const was = isRead(id);
   if (was === read) return;
   // Every copy of the story (the same article in other feeds) goes with it.
@@ -1574,7 +1641,7 @@ function markRead(id, read = true) {
   if (read && S.byId.has(id) && S.unread === 0) celebrate();
 }
 
-function markAllRead(items) {
+export function markAllRead(items) {
   const before = totalUnread();
   const t = Date.now();
   let n = 0;
@@ -1587,7 +1654,7 @@ function markAllRead(items) {
   if (before > 0 && totalUnread() === 0) celebrate();
 }
 
-function toggleStar(id) {
+export function toggleStar(id) {
   const it = S.byId.get(id) || S.starred[id];
   if (!it) return;
   if (S.starred[id]) delete S.starred[id];
@@ -1598,7 +1665,7 @@ function toggleStar(id) {
     bump('starred');
     checkBadges();
     // Keep the full text with the star, so it outlives the feed's own copy.
-    if (!it.c) feedContent(it.f).then((m) => { if (S.starred[id] && m?.[id]) { S.starred[id].c = m[id]; store.set('starred', S.starred); } }).catch(() => {});
+    if (!it.c) itemHtml(it).then((h) => { if (S.starred[id] && h) { S.starred[id].c = h; store.set('starred', S.starred); } }).catch(() => {});
   }
   store.set('starred', S.starred);
   updateEntryDom(id);
@@ -1616,7 +1683,7 @@ function noteActivity() {
   }
 }
 
-function streak() {
+export function streak() {
   const set = new Set(S.days);
   const d = new Date();
   if (!set.has(today())) d.setDate(d.getDate() - 1); // still alive if you read yesterday
@@ -1644,7 +1711,7 @@ const totalUnread = () => S.unread;
 const topicCache = new Map();
 
 /** Articles matching a topic. Cached until items, vectors or the threshold change. */
-function topicMatches(topic) {
+export function topicMatches(topic) {
   const key = `${S.version}|${S.settings.threshold}|${modelKey()}|${topic.query}`;
   const hit = topicCache.get(topic.id);
   if (hit?.key === key) return hit.result;
@@ -1654,7 +1721,7 @@ function topicMatches(topic) {
 }
 
 /** Word matching for topics and search. */
-const wordRe = (text) => {
+export const wordRe = (text) => {
   const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Words must start at a word edge ("AI" not in "said"; "agent" still finds "agents").
   // Chinese, Japanese, Thai, Arabic… don't separate words with spaces: match anywhere.
@@ -1680,7 +1747,7 @@ function computeTopic(topic) {
   return { items: out, scores };
 }
 
-async function createTopic(query) {
+export async function createTopic(query) {
   const status = $('#topicStatus');
   status.textContent = `Teaching the AI what you mean… (the first time downloads the model, ${EMBED_MODELS[modelKey()].size})`;
   const [qv] = await embed([query], (p) => { status.textContent = `Downloading the AI model… ${Math.round(p * 100)}%`; });
@@ -1757,7 +1824,7 @@ function viewTitle() {
   }
 }
 
-function sourceItems() {
+export function sourceItems() {
   // All items in the current view regardless of the unread filter (for counts / mark all).
   const keep = S.settings.unreadOnly;
   S.settings.unreadOnly = false;
@@ -1774,7 +1841,7 @@ function applyViewPrefs() {
   const p = S.settings.viewPrefs?.[viewKey()] || {};
   for (const k of Object.keys(VIEW_DEFAULTS)) S.settings[k] = (k === 'mode' ? S.settings.defaultMode : p[k]) ?? VIEW_DEFAULTS[k];
 }
-function setViewPref(k, value) {
+export function setViewPref(k, value) {
   S.settings[k] = value;
   S.settings.viewPrefs ??= {};
   const key = viewKey();
@@ -1810,7 +1877,7 @@ function route() {
   window.scrollTo(0, 0);
 }
 
-function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+export function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 
 // ---------- search ----------
 
@@ -1891,7 +1958,7 @@ async function runSearch(q) {
 
 // ---------- rendering ----------
 
-function renderSidebar() {
+export function renderSidebar() {
   const nav = $('#sidebar');
   const folders = new Map();
   for (const f of S.feeds) {
@@ -1919,16 +1986,16 @@ function renderSidebar() {
     <a class="nav-item${active('all')}" href="#/all"><span class="ico">📚</span><span class="name">All items</span>${count(total)}</a>
     <a class="nav-item${active('starred')}" href="#/starred"><span class="ico">⭐</span><span class="name">Starred</span>${nStar ? `<span class="count muted">${nStar}</span>` : ''}</a>
     <a class="nav-item${active('foryou')}" href="#/foryou"><span class="ico">🎯</span><span class="name">For you</span></a>
-    ${extrasSidebarHTML(active, count)}
-    ${smartSidebarHTML(active, count)}
-    <div class="nav-section"><span>AI topics</span><button class="mini" id="addTopicBtn" title="New AI topic" aria-label="New AI topic">＋</button></div>`;
-  if (!S.topics.length) html += `<button class="nav-empty" id="addTopicBtn2">Follow a topic across all feeds →</button>`;
+    ${extrasSidebarHTML(active, count)}`;
+  // Your subscriptions come first; then AI topics, investigations and the smart folders.
+  let topicsHTML = `<div class="nav-section"><span>AI topics</span><button class="mini" id="addTopicBtn" title="New AI topic" aria-label="New AI topic">＋</button></div>`;
+  if (!S.topics.length) topicsHTML += `<button class="nav-empty" id="addTopicBtn2">Follow a topic across all feeds →</button>`;
   for (const t of S.topics) {
     let n = '';
     if (S.vectorsState === 'ready' || S.vectorsState === 'missing') n = count(unreadOf(topicMatches(t).items));
-    html += `<a class="nav-item${active('topic', t.id)}" data-hue="${hueOf('t' + t.id)}" href="#/topic/${t.id}"><span class="ico">✨</span><span class="name">${esc(t.name)}</span>${n}</a>`;
+    topicsHTML += `<a class="nav-item${active('topic', t.id)}" data-hue="${hueOf('t' + t.id)}" href="#/topic/${t.id}"><span class="ico">✨</span><span class="name">${esc(t.name)}</span>${n}</a>`;
   }
-  html += invSidebarHTML(active, count);
+  topicsHTML += invSidebarHTML(active, count) + smartSidebarHTML(active, count);
   // Like Google Reader: feeds with nothing unread, and feeds that can't be read, are hidden
   // (and folders left empty by that) unless "Show all" is on. The open feed or folder always shows.
   const showAll = !!S.settings.showAllFeeds;
@@ -1957,6 +2024,7 @@ function renderSidebar() {
   }
   if (S.feeds.length && !shownFolders.length) html += `<p class="nav-note">All caught up. <button class="linkish" data-act="toggleallfeeds">Show all feeds</button></p>`;
   if (!S.feeds.length) html += `<p class="nav-note">No subscriptions yet. Press ＋ Subscribe to pick some.</p>`;
+  html += topicsHTML;
   if (S.ownProgress) html += `<p class="nav-note progress">⟳ Fetching your feeds… ${S.ownProgress.done} of ${S.ownProgress.total}</p>`;
   if (S.abPaused && abState()?.name) html += `<p class="nav-note warn">⏸ Automatic backup paused · <button class="linkish" data-act="resumebackup">Resume</button></p>`;
   html += `<p class="nav-note">${S.index.updated ? `Updated ${agoText(S.index.updated)}` : S.index.missing ? 'Waiting for the first feed update' : ''} · <button class="linkish" data-act="refresh">Refresh</button> · <a href="#/health" class="linkish">🩺 Feed health</a></p>`;
@@ -1983,7 +2051,7 @@ const SMART_HUES = {
   'topic:sport': 'teal', 'topic:games': 'purple', 'topic:culture': 'pink', 'topic:programming': 'indigo',
   'meta:today': 'blue', 'meta:video': 'red', 'meta:audio': 'purple', 'meta:long': 'teal', 'meta:opinion': 'amber',
 };
-const hueOf = (id) => SMART_HUES[id] || HUES[[...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % HUES.length];
+export const hueOf = (id) => SMART_HUES[id] || HUES[[...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % HUES.length];
 
 /** Smart folders under Starred: languages, topics and kinds, each with its unread count (empty ones hidden). */
 function smartSidebarHTML(active, count) {
@@ -2013,7 +2081,7 @@ function smartSidebarHTML(active, count) {
 // The header line, plus "Show them" when a search found more matches while you read.
 const headerSubHTML = () => (S.view.type === 'health' ? esc(healthCounts().line) : esc(headerSub())) + (S.view.pending ? ' · <button class="linkish" data-act="showpending">Show them</button>' : '')
   + (S.mutedHere > 0 ? ` · 🔇 ${S.mutedHere} muted <button class="linkish" data-act="showmuted">Show</button>` : S.mutedHere < 0 ? ' · <button class="linkish" data-act="showmuted">Hide muted</button>' : '');
-function renderHeaderCounts() {
+export function renderHeaderCounts() {
   const el = $('#viewHeader .sub');
   if (el) el.innerHTML = headerSubHTML();
 }
@@ -2095,7 +2163,7 @@ function entryHTML(it, idx) {
     <div class="row">
       <button class="star${star ? ' on' : ''}" data-act="star" aria-label="${star ? 'Unstar' : 'Star'}" title="Star (s)">${star ? '★' : '☆'}</button>
       <span class="src">${avatar(f)}${esc(f?.title || '')}</span>
-      <button type="button" class="line" data-act="toggle" aria-expanded="${expanded}"><span class="t">${esc(it.t)}</span><span class="snip"> – ${esc(it.s)}</span></button>
+      <button type="button" class="line" data-act="toggle" aria-expanded="${expanded}"><span class="t">${esc(it.t)}</span><span class="snip"> – ${esc(snipOf(it))}</span></button>
       ${score != null && score < 0.99 ? `<span class="match" title="How closely this matches">${Math.round(Math.min(score, 1) * 100)}%</span>` : ''}
       ${paywalled(it) ? '<span class="pw" title="Often behind a paywall" aria-label="Often behind a paywall">🔒</span>' : ''}${it.w ? `<span class="rt" title="Reading time">${readMinutes(it.w)} min</span>` : ''}
       <time datetime="${new Date(it.d).toISOString()}" title="${esc(fullTime(it.d))}">${ago(it.d)}</time>
@@ -2104,7 +2172,7 @@ function entryHTML(it, idx) {
   </article>`;
 }
 
-function bodyHTML(it) {
+export function bodyHTML(it) {
   const f = S.feedById.get(it.f);
   const star = !!S.starred[it.id];
   return `
@@ -2113,12 +2181,12 @@ function bodyHTML(it) {
     <div class="content" data-content><p class="loading">${esc(it.s || '')}</p></div>
     <div class="actions">
       <button data-act="star" class="${star ? 'on' : ''}">${star ? '★ Starred' : '☆ Star'}</button>
-      <button data-act="unread">${isRead(it.id) ? '◌ Keep unread' : '● Mark read'}</button>
       <a class="button" href="${esc(safeUrl(it.l) || '#')}" target="_blank" rel="noopener noreferrer">Open original ↗</a>
       <button data-act="fullarticle" title="Get the whole article through the relay, without ads or trackers">📄 Full article</button>
       ${foreignLang(it) ? `<button data-act="translate" title="Translate from ${esc(LANGS[foreignLang(it)] || foreignLang(it))} into ${esc(LANGS[translateTo()] || translateTo())}">🌐 Translate</button>` : ''}
       <button data-act="summarize" class="ai">✨ Summarize</button>
       <details class="menu more-menu"><summary class="button" title="More actions">⋯ More</summary><div class="menu-list">
+        <button data-act="unread">${isRead(it.id) ? '◌ Keep unread' : '● Mark read'}</button>
         <button data-act="related">🔗 More like this</button>
         <button data-act="digdeeper" title="Investigate this story with an AI assistant on the side (Grok can search X)">🕵️ Dig deeper</button>
         <button data-act="share">↗ Share</button>
@@ -2128,12 +2196,47 @@ function bodyHTML(it) {
     <div class="related" hidden></div>`;
 }
 
-async function fillContent(article) {
+/**
+ * Link posts (Hacker News through hnrss and the like) carry no article, only
+ * "Article URL: … Comments URL: … Points: 5 # Comments: 0". Read those apart.
+ */
+function linkPost(it, html) {
+  // Blocks run together in textContent: keep a space between them.
+  const text = strip(String(html || it.s || '').replace(/<\/(p|div|li)>|<br\s*\/?>/gi, ' $&')).replace(/\s+/g, ' ');
+  const m = /Article URL:\s*(\S+)\s*Comments URL:\s*(\S+)(?:\s*Points:\s*(\d+))?(?:\s*# Comments:\s*(\d+))?/.exec(text);
+  if (!m) return null;
+  const article = safeUrl(m[1]), comments = safeUrl(m[2]);
+  if (!article || !comments) return null;
+  return { article, comments, points: m[3] != null ? +m[3] : null, ncomments: m[4] != null ? +m[4] : null, self: article === comments };
+}
+
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+function linkPostLine(lp) {
+  return [lp.self ? 'Discussion' : host(lp.article), lp.points != null && plural(lp.points, 'point'), lp.ncomments != null && plural(lp.ncomments, 'comment')].filter(Boolean).join(' · ');
+}
+
+/** The list's one-line snippet. */
+function snipOf(it) {
+  if (it.s && it.s.startsWith('Article URL:')) { const lp = linkPost(it); if (lp) return linkPostLine(lp); }
+  return it.s || '';
+}
+
+export async function fillContent(article) {
   const it = S.byId.get(article.dataset.id) || S.starred[article.dataset.id];
   const box = article.querySelector('[data-content]');
   if (!it || !box || box.dataset.filled) return;
   box.dataset.filled = '1';
-  const html = it.c ?? (await feedContent(it.f))[it.id];
+  const html = await itemHtml(it);
+  const lp = linkPost(it, html);
+  if (lp) {
+    box.innerHTML = `<div class="link-post"><p class="lp-line">${lp.self ? '💬' : '🔗'} <a href="${esc(lp.article)}" target="_blank" rel="noopener noreferrer">${esc(lp.self ? it.t : host(lp.article))}</a> · ${esc(linkPostLine(lp).split(' · ').slice(1).join(' · ') || 'link')}</p>
+      <p class="lp-actions"><a class="button" href="${esc(lp.comments)}" target="_blank" rel="noopener noreferrer">💬 ${lp.ncomments ? `Read the ${plural(lp.ncomments, 'comment')}` : 'Discussion'} ↗</a></p></div>`;
+    applyHighlights(box, it.id);
+    // The article itself, through the relay, like 📄 Full article (if that fails, the card stays).
+    const btn = article.querySelector('[data-act="fullarticle"]');
+    if (!lp.self && btn && !/\.pdf($|\?)/i.test(lp.article)) showFullArticle(article, btn, { quiet: true, keep: box.innerHTML });
+    return;
+  }
   if (!html) { box.innerHTML = `<p>${esc(it.s || '')}</p>${safeUrl(it.i) ? `<img src="${esc(safeUrl(it.i))}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}`; applyHighlights(box, it.id); return; }
   box.innerHTML = sanitize(html, safeUrl(it.l) || location.href);
   if (safeUrl(it.i) && !box.querySelector('img')) box.insertAdjacentHTML('afterbegin', `<img class="lead" src="${esc(safeUrl(it.i))}" alt="" loading="lazy" referrerpolicy="no-referrer">`);
@@ -2214,29 +2317,32 @@ function greeting() {
 function renderHome() {
   const list = $('#list');
   const unread = S.uniq.filter((i) => !isRead(i.id));
-  const fresh = unread.filter((i) => i.i).slice(0, 6);
+  const fresh = spread(unread.filter((i) => i.i), 6, 1);
   const freshIds = new Set(fresh.map((i) => i.id));
-  const latest = unread.filter((i) => !freshIds.has(i.id)).slice(0, 8);
+  const latest = spread(unread.filter((i) => !freshIds.has(i.id)), 8, 2);
   const n = streak();
   const feedsWithUnread = new Set(unread.map((i) => i.f)).size;
+  // Shown once there's something of yours a cleared browser would lose.
+  const deviceCard = !store.get('deviceNoteDismissed', false) && hasYourStuff();
+  const welcome = welcomeHTML();
   list.innerHTML = `
     <section class="home">
-      ${store.get('deviceNoteDismissed', false) ? '' : deviceNoteHTML(true)}
+      ${deviceCard ? deviceNoteHTML(true) : ''}
       <div class="hero">
         <h1>${greeting()} 👋</h1>
         <p>${unread.length ? `You have <b>${unread.length}</b> unread article${unread.length === 1 ? '' : 's'} from <b>${feedsWithUnread}</b> feed${feedsWithUnread === 1 ? '' : 's'}.` : S.items.length ? '<b>Inbox zero.</b> You read everything. 🎉' : 'Your reader is warming up.'}
           ${n > 1 ? ` You're on a <b>${n}-day</b> streak 🔥` : ''}</p>
         <div class="hero-actions">
           <a class="button primary" href="#/all">Start reading →</a>
-          <button data-act="triage" title="Sort your unread fast, and teach For you what you like (t)">⚡ Swipe round</button>
-          <button data-act="surprise">🎲 Surprise me</button>
           <button data-act="brief" class="ai">✨ Brief me on what's new</button>
         </div>
+        <p class="hero-more">Or <button class="linkish" data-act="triage" title="Sort your unread fast, and teach For you what you like (t)">⚡ play a swipe round</button> · <button class="linkish" data-act="surprise">🎲 surprise me</button></p>
         <div class="brief" id="brief" hidden></div>
       </div>
+      ${welcome}
       ${morningHTML()}
       ${recapLineHTML()}
-      ${homeForYouHTML()}
+      ${welcome ? '' : homeForYouHTML()}
       ${homeStoriesHTML()}
       ${fresh.length ? `<h2 class="home-h">Fresh picks</h2><div class="cards">${fresh.map((it) => {
         const f = S.feedById.get(it.f);
@@ -2248,10 +2354,63 @@ function renderHome() {
       <div class="chips">${S.topics.map((t) => `<a class="chip" href="#/topic/${t.id}">✨ ${esc(t.name)}${S.vectorsState !== 'loading' ? ` <b>${unreadOf(topicMatches(t).items)}</b>` : ''}</a>`).join('')}<button class="chip add" data-act="newtopic">＋ New topic</button></div>
       ${tidyHTML()}
       ${healthSummaryHTML()}
-      ${store.get('deviceNoteDismissed', false) ? deviceNoteHTML(false) : ''}
+      ${deviceCard ? '' : deviceNoteHTML(false)}
     </section>`;
 
   if (S.settings.autoBrief) morningBrief(false);
+}
+
+/** Anything of yours a cleared browser would lose: feeds you added, stars, highlights, topics. */
+const hasYourStuff = () => S.feeds.some((f) => f.own) || Object.keys(S.starred).length > 0 || highlightCount() > 0 || S.topics.length > 0;
+
+/** At most `per` from each feed first (so one busy feed can't fill it), then the rest in order. */
+function spread(items, max, per) {
+  const out = [], n = new Map(), rest = [];
+  for (const it of items) {
+    if (out.length >= max) break;
+    if ((n.get(it.f) || 0) < per) { out.push(it); n.set(it.f, (n.get(it.f) || 0) + 1); } else rest.push(it);
+  }
+  return out.length < max ? out.concat(rest.slice(0, max - out.length)) : out;
+}
+
+/** First visit: pick a few interests and get good feeds for them (from Discover). */
+function welcomeHTML() {
+  if (store.get('welcomed', false) || S.feeds.some((f) => f.own)) return '';
+  const cats = S.dirCats || [];
+  if (!cats.length) { loadDirectory().then((d) => { S.dirCats = d.categories.map((c) => c.name); if (S.dirCats.length && S.view.type === 'home') refreshHome(); }); return ''; }
+  const picked = S.welcomePick || new Set();
+  return `<section class="welcome" aria-labelledby="welcomeH"><h2 id="welcomeH">Make it yours</h2>
+    <p>Pick a few things you're into, and the reader adds good feeds for them. You can remove any later.</p>
+    <div class="chips" role="group" aria-label="Interests">${cats.map((c) => `<button type="button" class="chip${picked.has(c) ? ' on' : ''}" data-welcome="${esc(c)}" aria-pressed="${picked.has(c)}">${esc(c)}</button>`).join('')}</div>
+    <div class="welcome-actions"><button class="primary" data-act="welcomeadd"${picked.size ? '' : ' disabled'}>${picked.size ? `Add feeds for ${picked.size} interest${picked.size === 1 ? '' : 's'}` : 'Pick an interest'}</button><button class="ghost" data-act="welcomeskip">Not now</button><span class="welcome-status" role="status"></span></div></section>`;
+}
+
+/** Subscribes to the top feeds (three each) of the picked Discover categories. */
+async function welcomeAdd() {
+  const picked = [...(S.welcomePick || [])];
+  const dir = await loadDirectory();
+  const have = new Set(S.feeds.map((f) => f.url));
+  const todo = dir.categories.filter((c) => picked.includes(c.name)).flatMap((c) => c.feeds.filter((f) => !have.has(f.url)).slice(0, 3).map((f) => ({ ...f, cat: c.name })));
+  const status = () => document.querySelector('.welcome-status');
+  document.querySelectorAll('.welcome button').forEach((b) => { b.disabled = true; });
+  let done = 0, added = 0;
+  const one = async (f) => {
+    try {
+      const feed = await addFeed(f.url, f.cat);
+      const sub = feed && liveSub(feed.url);
+      if (sub && !sub.titleSet) { sub.title = f.title; sub.titleSet = true; saveSubs(); }
+      added++;
+    } catch {}
+    done++;
+    const st = status(); if (st) st.textContent = `Adding feeds… ${done} of ${todo.length}`;
+  };
+  const queue = [...todo];
+  await Promise.all([0, 1, 2].map(async () => { while (queue.length) await one(queue.shift()); }));
+  store.set('welcomed', true);
+  S.welcomePick = null;
+  render();
+  renderSidebar();
+  toast(added ? `Added ${added} feed${added === 1 ? '' : 's'}. Their articles are in the sidebar.` : "Couldn't reach those feeds right now. Try ＋ Subscribe → Discover later.", 5000);
 }
 
 /** Home: the best unread for you (once it has learned a little). */
@@ -2278,7 +2437,7 @@ function updateTitle() {
 
 // ---------- organising: rename and move feeds, rename and delete folders ----------
 
-const allFolderNames = () => [...new Set(S.feeds.flatMap(feedFolders))].filter((n) => n && n !== RETIRED).sort((a, b) => a.localeCompare(b));
+export const allFolderNames = () => [...new Set(S.feeds.flatMap(feedFolders))].filter((n) => n && n !== RETIRED).sort((a, b) => a.localeCompare(b));
 
 /** Puts a feed in exactly these folders. */
 function setFeedFolders(sub, names) {
@@ -2287,7 +2446,7 @@ function setFeedFolders(sub, names) {
   if (list.length > 1) sub.folders = list.slice(1); else delete sub.folders;
 }
 
-function openEditFeed(id) {
+export function openEditFeed(id) {
   const f = S.feedById.get(id);
   const sub = f && liveSub(f.url);
   if (!sub) return;
@@ -2327,7 +2486,7 @@ function moveFeed(id, from, to) {
   toast(`Moved ${sub.title} to ${to}`);
 }
 
-function openFolderDialog(name, mode) {
+export function openFolderDialog(name, mode) {
   S.folderEditing = name;
   const n = S.feeds.filter((f) => feedFolders(f).includes(name)).length;
   $('#folderDialogTitle').textContent = mode === 'rename' ? 'Rename folder' : `Delete “${name}”?`;
@@ -2422,7 +2581,7 @@ function renderHealth() {
 }
 
 /** Fetches every one of your feeds now (retired ones too) and applies the rules. */
-async function checkAllFeeds() {
+export async function checkAllFeeds() {
   for (const sub of S.subs || []) if (sub.own && sub.error) delete sub.probedAt; // look for moved feeds again
   toast('Checking every feed. With many feeds this takes a while; the relay allows 60 a minute.', 5000);
   const run = refreshOwnFeeds({ force: true, wait: true, includeRetired: true });
@@ -2459,7 +2618,7 @@ function keepFeed(id) {
   refreshOwnFeeds();
 }
 
-function render() {
+export function render() {
   document.body.classList.toggle('pane', paneOn());
   renderSidebar();
   renderHeader();
@@ -2535,13 +2694,13 @@ function openEntry(a) {
   if (!isRead(id)) { markRead(id); noteOpened(S.byId.get(id)); }
 }
 
-function closeEntry(a) {
+export function closeEntry(a) {
   a.classList.remove('open');
   a.querySelector('.line')?.setAttribute('aria-expanded', 'false');
   a.querySelector('.body')?.remove();
 }
 
-function toggleEntry(a) {
+export function toggleEntry(a) {
   const idx = +a.dataset.idx;
   if (paneOn()) { select(idx, { open: true, scroll: false }); return; }
   if (listMode() && a.classList.contains('open') && S.cur === idx) { closeEntry(a); return; }
@@ -2564,14 +2723,14 @@ const moreObserver = new IntersectionObserver((list) => {
   if (list.some((e) => e.isIntersecting)) { moreObserver.disconnect(); renderList(false); }
 }, { rootMargin: '600px' });
 
-function surprise() {
+export function surprise() {
   const pool = S.uniq.filter((i) => !isRead(i.id));
   const pick = (pool.length ? pool : S.uniq)[Math.floor(Math.random() * (pool.length || S.uniq.length))];
   if (!pick) { toast('Nothing to surprise you with yet'); return; }
   openItemAnywhere(pick.id);
 }
 
-function openItemAnywhere(id) {
+export function openItemAnywhere(id) {
   const it = S.byId.get(id);
   if (!it) return;
   go(`#/feed/${it.f}`);
@@ -2587,7 +2746,7 @@ function openItemAnywhere(id) {
 
 // ---------- AI actions ----------
 
-function needKey() {
+export function needKey() {
   const { p, key } = ai();
   if (key) return false;
   toast(`Add your ${p.name} API key in ⚙ Settings to use ✨ AI features`, 4000);
@@ -2597,7 +2756,7 @@ function needKey() {
 }
 
 /** Streams an AI answer into box, with a "via" line naming the assistant. */
-async function streamAI(box, { system, prompt, pool, working, signal, closable }) {
+export async function streamAI(box, { system, prompt, pool, working, signal, closable }) {
   const { p, key, model } = ai();
   // The briefing box gets a ✕ (Esc closes it too).
   const close = closable ? '<button type="button" class="icon-btn brief-close" data-act="closebrief" aria-label="Close the briefing (Esc)" title="Close (Esc)">✕</button>' : '';
@@ -2623,7 +2782,7 @@ async function summarize(article) {
   if (needKey()) return;
   const it = S.byId.get(article.dataset.id) || S.starred[article.dataset.id];
   const out = article.querySelector('.ai-out');
-  const html = it.c ?? (await feedContent(it.f))[it.id] ?? it.s;
+  const html = fullArticles.get(it.id) ?? (await itemHtml(it)) ?? it.s;
   const text = strip(html || it.s).slice(0, 30000);
   await streamAI(out, {
     working: 'Reading it for you…',
@@ -2632,7 +2791,7 @@ async function summarize(article) {
   });
 }
 
-async function brief() {
+export async function brief() {
   if (needKey()) return;
   const box = $('#brief');
   const pool = (S.view.type === 'home' ? S.items : S.list).filter((i) => S.view.type === 'search' || S.view.type === 'starred' || !isRead(i.id)).slice(0, 40);
@@ -2661,14 +2820,14 @@ function closeBrief() {
   return true;
 }
 
-function switchProvider(id) {
+export function switchProvider(id) {
   S.settings.aiProvider = id;
   saveSettings();
   const { p, key } = ai();
   toast(`✨ AI assistant: ${p.name}${key ? '' : ' (add its key in ⚙ Settings)'}`);
 }
 
-function formatAI(text, pool) {
+export function formatAI(text, pool) {
   let html = esc(text)
     .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
     .split('\n').map((line) => (/^\s*[-•]\s+/.test(line) ? `<li>${line.replace(/^\s*[-•]\s+/, '')}</li>` : line.trim() ? `<p>${line}</p>` : '')).join('');
@@ -2705,1057 +2864,6 @@ async function share(article) {
   } catch { /* cancelled */ }
 }
 
-// ---------- investigations: dig into a subject with an AI assistant ----------
-//
-// An investigation is a subject you're digging into: a side panel where you
-// question an assistant about the articles in your reader, with Grok also
-// searching X and the web; and it can follow the subject (an AI topic, a news
-// search feed, and an X watch), opening with what's new since you last looked.
-// Everything is kept on this device. Questions go only to the assistant you use.
-
-const INV_ARTICLES = 15;      // articles given to the assistant with each question
-const X_RECHECK_MS = 30 * 60e3; // an X watch checks again on opening after 30 minutes
-
-const invById = (id) => S.invs.find((x) => x.id === id);
-// Only what's worth keeping: not the working state of a question in progress.
-const saveInvs = () => store.set('investigations', S.invs.map(({ _pool, abort, busy, busyText, sinceLast, ...keep }) => keep));
-const grokKey = () => S.settings.keys.xai || '';
-
-/** The assistant an investigation uses: Grok when you have its key (it can search X), else your pick. */
-function invAssistant() {
-  if (grokKey()) return { p: provider('xai'), key: grokKey(), model: S.settings.models.xai || 'auto', live: true };
-  return { ...ai(), live: false };
-}
-
-/** Articles in your reader about the investigation, best first (cached until articles change). */
-function invPool(inv) {
-  const key = `${S.version}|${S.settings.threshold}|${modelKey()}`;
-  if (inv._pool?.key === key) return inv._pool.items;
-  const qv = inv.qv && inv.qvModel === modelKey() ? Float32Array.from(inv.qv) : null;
-  const phrase = wordRe(inv.query.trim());
-  const words = inv.query.trim().split(/\s+/).filter((w) => w.length > 2).map(wordRe);
-  const scored = [];
-  for (const it of S.uniq) {
-    const hay = `${it.t} ${it.s}`;
-    let score = 0;
-    const v = qv && S.vectors.get(it.id);
-    if (v) score = dot(qv, v);
-    if (phrase.test(hay)) score = Math.max(score, 0.99);
-    else if (words.length > 1 && words.every((w) => w.test(hay))) score = Math.max(score, 0.6);
-    if (it.id === inv.seed) score = 2;
-    if (inv.follow?.feedId && it.f === inv.follow.feedId) score = Math.max(score, 0.7);
-    if (score >= S.settings.threshold) scored.push([it, score]);
-  }
-  scored.sort((a, b) => b[1] - a[1]);
-  inv._pool = { key, items: scored.map(([it]) => it) };
-  return inv._pool.items;
-}
-
-/** New articles about it since you last looked. */
-const invNew = (inv) => (inv.lastOpened ? invPool(inv).filter((it) => it.d > inv.lastOpened) : []);
-
-/** Starts (or reopens) an investigation of a search, a topic or an article. */
-async function startInvestigation({ query, name, articleId }) {
-  query = query.trim();
-  let inv = S.invs.find((x) => x.query.toLowerCase() === query.toLowerCase());
-  if (!inv) {
-    inv = { id: hash(query + Date.now()), name: (name || query).replace(/^./, (c) => c.toUpperCase()).slice(0, 80), query, created: Date.now(), lastOpened: 0, follow: {}, thread: [], ...(articleId ? { seed: articleId } : {}) };
-    S.invs.unshift(inv);
-    saveInvs();
-  }
-  openInvestigation(inv.id);
-  // Its meaning, for finding related articles (in the background; word matches work meanwhile).
-  if (!inv.qv || inv.qvModel !== modelKey()) {
-    try {
-      const seed = articleId && (S.byId.get(articleId) || S.starred[articleId]);
-      const [qv] = await embed([seed ? embedText(seed) : query]);
-      inv.qv = Array.from(qv, (x) => +x.toFixed(4));
-      inv.qvModel = modelKey();
-      delete inv._pool;
-      saveInvs();
-      if (S.invOpen === inv.id) renderInv();
-      renderSidebar();
-    } catch (e) { console.warn('Investigation vector', e); }
-  }
-}
-
-function openInvestigation(id) {
-  const inv = invById(id);
-  if (!inv) return;
-  S.invOpen = id;
-  $('#invFab').hidden = true;
-  document.body.classList.add('inv-open');
-  // What changed since last time, worked out before it's marked as seen.
-  inv.sinceLast = inv.lastOpened ? { at: inv.lastOpened, items: invNew(inv).slice(0, 12) } : null;
-  inv.lastOpened = Date.now();
-  saveInvs();
-  renderInv();
-  renderSidebar();
-  setInvWidth(savedInvWidth(), false);
-  $('#invPanel').focus();
-  // Watching X: check for news there too, at most every 30 minutes.
-  if (inv.follow?.x && grokKey() && Date.now() - (inv.xChecked || 0) > X_RECHECK_MS && !inv.busy) askInv(inv, '', 'updates');
-}
-
-function minimizeInvestigation() {
-  const inv = invById(S.invOpen);
-  closeInvestigation();
-  if (!inv) return;
-  const fab = $('#invFab');
-  fab.dataset.inv = inv.id;
-  fab.textContent = `🕵️ Back to “${inv.name.length > 28 ? inv.name.slice(0, 27) + '…' : inv.name}”`;
-  fab.hidden = false;
-}
-
-function closeInvestigation() {
-  const fab = $('#invFab');
-  if (fab) fab.hidden = true;
-  S.invOpen = null;
-  document.body.classList.remove('inv-open');
-  $('#invPanel').innerHTML = '';
-  renderSidebar();
-}
-
-/* Separators beside the articles: drag one (or focus it and use the arrow
-   keys) to make the sidebar or an investigation wider or narrower. Widths
-   are a preference for this device only. Double-click puts one back. */
-const MAIN_MIN = 460;
-// Device-only preferences use the srl. prefix (sr. keys are moved into the database at start).
-const PANES = {
-  inv: { handle: '#invResizer', pane: '#invPanel', cssVar: '--inv-w', key: 'srl.invWidth', min: 280, side: 'right' },
-  nav: { handle: '#navResizer', pane: '#sidebar', cssVar: '--nav-w', key: 'srl.navWidth', min: 180, maxCap: 440, side: 'left' },
-  list: { handle: '#listResizer', pane: '#list', cssVar: '--list-w', key: 'srl.listWidth', min: 260, side: 'left' },
-};
-/** Width the pane is showing as a column (0 when hidden or floating over the page). */
-function columnWidth(sel) {
-  const el = $(sel);
-  return el && el.offsetParent && getComputedStyle(el).position !== 'fixed' ? el.offsetWidth : 0;
-}
-function paneMax(name) {
-  const c = PANES[name];
-  // The article list leaves the reading pane at least 380px.
-  if (name === 'list') return Math.max(c.min, ($('main')?.clientWidth || innerWidth) - 20 - 9 - 380);
-  const other = name === 'inv' ? '#sidebar' : '#invPanel';
-  const room = window.innerWidth - columnWidth(other) - (paneOn() ? 700 : MAIN_MIN);
-  return Math.max(c.min, Math.min(room, c.maxCap || window.innerWidth * 0.7));
-}
-function savedWidth(name) { try { const w = +localStorage.getItem(PANES[name].key); return w > 0 ? w : null; } catch { return null; } }
-function setPaneWidth(name, w, save = true) {
-  const c = PANES[name], root = document.documentElement.style;
-  if (w == null) {
-    root.removeProperty(c.cssVar);
-    if (save) try { localStorage.removeItem(c.key); } catch {}
-  } else {
-    w = Math.round(Math.min(paneMax(name), Math.max(c.min, w)));
-    root.setProperty(c.cssVar, w + 'px');
-    if (save) try { localStorage.setItem(c.key, String(w)); } catch {}
-  }
-  const h = $(c.handle), now = $(c.pane)?.offsetWidth || w || c.min;
-  if (h) { h.setAttribute('aria-valuenow', String(now)); h.setAttribute('aria-valuemin', String(c.min)); h.setAttribute('aria-valuemax', String(Math.round(paneMax(name)))); }
-}
-const restorePane = (name) => { const w = savedWidth(name); if (w) setPaneWidth(name, w, false); };
-const setInvWidth = (w, save) => setPaneWidth('inv', w, save);
-const savedInvWidth = () => savedWidth('inv');
-function initResizer(name) {
-  const c = PANES[name], h = $(c.handle);
-  if (!h) return;
-  // Dragging toward the articles makes the pane wider.
-  const grow = (dx) => (c.side === 'right' ? -dx : dx);
-  setPaneWidth(name, savedWidth(name), false); // also gives the handle its aria values
-  h.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    h.setPointerCapture(e.pointerId);
-    const startX = e.clientX, startW = $(c.pane).offsetWidth;
-    document.body.classList.add('resizing');
-    h.classList.add('dragging');
-    let raf = 0, x = startX;
-    const move = (ev) => { x = ev.clientX; if (!raf) raf = requestAnimationFrame(() => { raf = 0; setPaneWidth(name, startW + grow(x - startX), false); }); };
-    const up = () => {
-      h.removeEventListener('pointermove', move);
-      h.removeEventListener('pointerup', up);
-      h.removeEventListener('pointercancel', up);
-      cancelAnimationFrame(raf);
-      document.body.classList.remove('resizing');
-      h.classList.remove('dragging');
-      if (x !== startX) setPaneWidth(name, startW + grow(x - startX));
-    };
-    h.addEventListener('pointermove', move);
-    h.addEventListener('pointerup', up);
-    h.addEventListener('pointercancel', up);
-  });
-  h.addEventListener('dblclick', () => setPaneWidth(name, null));
-  h.addEventListener('keydown', (e) => {
-    const w = $(c.pane).offsetWidth, step = e.shiftKey ? 80 : 24;
-    if (e.key === 'ArrowLeft') setPaneWidth(name, w + grow(-step));
-    else if (e.key === 'ArrowRight') setPaneWidth(name, w + grow(step));
-    else if (e.key === 'Home') setPaneWidth(name, paneMax(name));
-    else if (e.key === 'End') setPaneWidth(name, c.min);
-    else return;
-    e.preventDefault(); e.stopPropagation();
-  });
-}
-function initResizers() {
-  initResizer('nav');
-  initResizer('inv');
-  initResizer('list');
-  // A smaller window shouldn't leave the side columns crowding out the articles.
-  let paneTimer = 0;
-  window.addEventListener('resize', () => {
-    restorePane('nav'); restorePane('inv'); restorePane('list');
-    hideMenu(false);
-    // Crossing the reading pane's minimum width switches the layout (and the header's Pane button).
-    clearTimeout(paneTimer);
-    paneTimer = setTimeout(() => {
-      const paneBtn = !!$('#viewHeader [data-act="pane"]') !== innerWidth >= PANE_MIN_WIDTH;
-      if (S.view.type !== 'home' && (document.body.classList.contains('pane') !== paneOn() || paneBtn)) render();
-    }, 150);
-  });
-}
-
-/** Plain text answers with [n] article citations, links, bullets, headings and bold. */
-function formatInv(text, articles) {
-  const links = [];
-  let t = esc(text)
-    // Markdown links and bare links, kept aside so other formatting leaves them alone.
-    .replace(/\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)/g, (m, label, url) => { links.push([label, url]); return `\u0000${links.length - 1}\u0000`; })
-    .replace(/(^|[\s(])(https?:\/\/[^\s)<]+)/g, (m, pre, url) => { links.push([null, url.replace(/[.,;:]+$/, '')]); return `${pre}\u0000${links.length - 1}\u0000`; });
-  t = t.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|\s)\*(\S[^*\n]*?)\*(?=\s|$)/g, '$1<i>$2</i>');
-  let html = t.split('\n').map((line) => {
-    if (/^\s*#{1,4}\s+/.test(line)) return `<h4>${line.replace(/^\s*#{1,4}\s+/, '')}</h4>`;
-    if (/^\s*([-•*]|\d+[.)])\s+/.test(line)) return `<li>${line.replace(/^\s*([-•*]|\d+[.)])\s+/, '')}</li>`;
-    return line.trim() ? `<p>${line}</p>` : '';
-  }).join('');
-  html = html.replace(/(<li>.*?<\/li>)+/g, (m) => `<ul>${m}</ul>`);
-  html = html.replace(/\[(\d+)\]/g, (m, n) => { const it = articles?.[n - 1]; return it ? `<a href="#" class="cite" data-open="${esc(it.id)}" title="${esc(it.t)}">${n}</a>` : m; });
-  return html.replace(/\u0000(\d+)\u0000/g, (m, k) => {
-    const [label, raw] = links[+k];
-    const url = safeUrl(raw.replace(/&amp;/g, '&'));
-    if (!url) return esc(label || raw);
-    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label || esc(linkLabel(url))}</a>`;
-  });
-}
-
-/** A short name for a link: @handle for X posts, the site otherwise. */
-function linkLabel(url) {
-  try {
-    const u = new URL(url);
-    if (/(^|\.)(x|twitter)\.com$/.test(u.hostname)) { const h = u.pathname.split('/')[1]; return h && !['i', 'search', 'hashtag'].includes(h) ? '@' + h : 'X'; }
-    return u.hostname.replace(/^www\./, '');
-  } catch { return url; }
-}
-/** The video id of a YouTube link ('' if it isn't one). */
-function ytId(url) {
-  try {
-    const u = new URL(url);
-    const h = u.hostname.replace(/^(www|m|music)\./, '');
-    const id = h === 'youtu.be' ? u.pathname.slice(1) : h === 'youtube.com' ? (u.searchParams.get('v') || (/^\/(shorts|live|embed)\/([\w-]{11})/.exec(u.pathname) || [])[2] || '') : '';
-    return /^[\w-]{11}$/.test(id) ? id : '';
-  } catch { return ''; }
-}
-const isXLink = (url) => /^https?:\/\/(www\.|mobile\.)?(x|twitter)\.com\//i.test(url);
-
-function invSourcesHTML(msg) {
-  const arts = (msg.articles || []).map((id) => S.byId.get(id) || S.starred[id]).filter(Boolean);
-  const cited = new Set([...msg.text.matchAll(/\[(\d+)\]/g)].map((m) => +m[1]));
-  const usedArts = arts.map((it, k) => [it, k + 1]).filter(([, n]) => cited.has(n));
-  const links = msg.links || [];
-  if (!usedArts.length && !links.length) return '';
-  // Videos without a title: take the name the answer gives it (its bold title or link text).
-  const vids = links.filter((l) => ytId(l.url)).map((l) => {
-    if (l.title) return l;
-    const line = msg.text.split('\n').find((x) => x.includes(ytId(l.url))) || '';
-    const name = /\*\*(.+?)\*\*/.exec(line)?.[1] || /\[([^\]]+)\]\(/.exec(line)?.[1] || line.replace(/^\s*[-*•\d.)]+\s*/, '').split(/\s+[—–-]\s+|https?:/)[0].trim();
-    return { ...l, title: name.slice(0, 120) };
-  });
-  const xs = links.filter((l) => isXLink(l.url));
-  const web = links.filter((l) => !isXLink(l.url) && !ytId(l.url));
-  const li = (l, ico) => `<li><a href="${esc(safeUrl(l.url) || '#')}" target="_blank" rel="noopener noreferrer"><span class="src-ico">${ico}</span>${esc(l.title || linkLabel(l.url))}</a>${l.title ? ` <span class="muted">${esc(linkLabel(l.url))}</span>` : ''}</li>`;
-  return `<details class="inv-sources"${msg === S.invs.find((x) => x.id === S.invOpen)?.thread.at(-1) ? ' open' : ''}><summary>Sources: ${[
-    usedArts.length ? `${usedArts.length} from your feeds` : '', vids.length ? `${vids.length} video${vids.length === 1 ? '' : 's'}` : '', xs.length ? `${xs.length} on X` : '', web.length ? `${web.length} on the web` : '',
-  ].filter(Boolean).join(' · ')}</summary>
-    ${vids.length ? `<div class="yt-grid">${vids.map((l) => { const id = ytId(l.url); return `<div class="yt-item"><button class="yt-card" data-act="invplay" data-yt="${id}" aria-label="Play ${esc(l.title || 'video')}"><img src="https://i.ytimg.com/vi/${id}/mqdefault.jpg" alt="" loading="lazy" referrerpolicy="no-referrer"><span class="yt-play" aria-hidden="true">▶</span></button><a href="${esc(safeUrl(l.url))}" target="_blank" rel="noopener noreferrer">${esc(l.title || 'Watch on YouTube')}</a></div>`; }).join('')}</div>` : ''}
-    <ul>
-    ${usedArts.map(([it, n]) => `<li><a href="#" data-open="${esc(it.id)}"><span class="src-ico">${n}</span>${esc(it.t)}</a> <span class="muted">${esc(S.feedById.get(it.f)?.title || '')} · ${ago(it.d)}</span></li>`).join('')}
-    ${xs.map((l) => li(l, '𝕏')).join('')}${web.map((l) => li(l, '🌐')).join('')}</ul></details>`;
-}
-
-const INV_PROMPTS = [
-  ['x', "𝕏 What's X saying?", "What are people on X saying about this right now? Eyewitnesses, officials, journalists and experts first. Quote the key posts with their account and time, and say what's confirmed and what's only claimed."],
-  ['youtube', '▶️ YouTube videos', 'Search YouTube for videos about this: news reports, eyewitness footage, official briefings and expert analysis. List up to 8, newest first, each with its title, channel, date and youtube.com link, and one line on what it shows and how trustworthy it looks. Flag re-uploads, old footage passed off as new, and AI-made videos.'],
-  ['', '🧭 Timeline', 'Build a timeline of what happened, with dates and times, citing a source for each step.'],
-  ['', '👥 Who & what', 'Who and what are involved: people, organisations, places, vehicles or aircraft, companies? One line each on their role, with sources.'],
-  ['', '⚖️ Where sources disagree', 'Where do the sources disagree or contradict each other (numbers, causes, names, timing)? Which seems most reliable and why?'],
-  ['', '❓ Still unknown', "What isn't known yet, and what should I look for next? Suggest primary sources (official statements, records, data) I can check."],
-];
-
-function renderInv() {
-  const box = $('#invPanel');
-  const inv = invById(S.invOpen);
-  if (!box || !inv) return;
-  const a = invAssistant();
-  const pool = invPool(inv);
-  const f = inv.follow || {};
-  const since = inv.sinceLast;
-  const topic = f.topicId && S.topics.find((t) => t.id === f.topicId);
-  const feed = f.feedId && S.feedById.get(f.feedId);
-  box.innerHTML = `
-    <header class="inv-head">
-      <div class="inv-title"><span aria-hidden="true">🕵️</span><h2>${esc(inv.name)}</h2><button class="mini" data-act="invrename" title="Rename" aria-label="Rename investigation">✎</button></div>
-      <button class="icon-btn" data-act="invclose" aria-label="Close investigation" title="Close (Esc)">✕</button>
-    </header>
-    <div class="inv-scroll" id="invScroll">
-      <p class="inv-meta">${pool.length} article${pool.length === 1 ? '' : 's'} in your reader · <a href="#/search/${encodeURIComponent(inv.query)}">show them</a></p>
-      <div class="inv-follow" role="group" aria-label="Follow this subject">
-        <span class="muted">Follow:</span>
-        <button class="chip${topic ? ' on' : ''}" data-act="invfollow" data-what="topic" aria-pressed="${!!topic}" title="An AI topic in the sidebar collects new articles about this from all your feeds">✨ AI topic</button>
-        <button class="chip${feed ? ' on' : ''}" data-act="invfollow" data-what="feed" aria-pressed="${!!feed}" title="A news search feed for “${esc(inv.query)}”">📰 News feed</button>
-        <button class="chip${f.x ? ' on' : ''}" data-act="invfollow" data-what="x" aria-pressed="${!!f.x}" title="${grokKey() ? 'Grok checks X and the web for news when you open this' : 'Needs a Grok (xAI) key in ⚙ Settings'}">𝕏 Watch X</button>
-      </div>
-      ${since ? `<div class="inv-card"><h3>Since you last looked <span class="muted">(${agoText(since.at)})</span></h3>
-        ${since.items.length ? `<ul>${since.items.map((it) => `<li><a href="#" data-open="${esc(it.id)}">${esc(it.t)}</a> <span class="muted">${esc(S.feedById.get(it.f)?.title || '')} · ${ago(it.d)}</span></li>`).join('')}</ul>` : '<p class="muted">No new articles in your feeds.</p>'}
-        ${grokKey() ? `<button data-act="invupdates" ${inv.busy ? 'disabled' : ''}>𝕏 What's new on X & the web</button>` : ''}</div>` : ''}
-      ${inv.thread.length ? '' : `<div class="inv-card intro"><p>Ask anything about <b>${esc(inv.name)}</b>. ${a.live
-        ? 'Grok reads the articles in your reader and <b>searches X and the web</b> live, with links to every post and page it used.'
-        : `${esc(a.p.name)} answers from the articles in your reader. <b>To search X and the web live, add a Grok (xAI) key</b> in ⚙ Settings.`}</p></div>`}
-      <div class="inv-thread">${inv.thread.map((m, k) => m.role === 'user'
-        ? `<div class="inv-q">${esc(m.label || m.text)}</div>`
-        : `<div class="inv-a${m.error ? ' error' : ''}" data-k="${k}">${m.error ? `<p>${esc(m.text)}</p>` : formatInv(m.text, (m.articles || []).map((id) => S.byId.get(id) || S.starred[id]))}
-          ${m.error ? '' : invSourcesHTML(m)}<p class="via">${esc(m.by || '')}${m.searches ? ` · ${m.searches} live search${m.searches === 1 ? '' : 'es'}` : ''} · ${ago(m.at)}</p></div>`).join('')}
-        ${inv.busy ? `<div class="inv-a working" id="invLive"><p class="loading">${esc(inv.busyText || 'Thinking…')}</p></div>` : ''}</div>
-    </div>
-    <div class="inv-ask">
-      <div class="inv-prompts">${INV_PROMPTS.filter(([x]) => !x || a.live).map(([, label, q], k) => `<button class="chip" data-act="invprompt" data-k="${k}" ${inv.busy ? 'disabled' : ''}>${label}</button>`).join('')}</div>
-      <form id="invForm" class="inv-form">
-        <textarea id="invInput" rows="2" placeholder="Ask about ${esc(inv.name)}…" aria-label="Your question"></textarea>
-        ${inv.busy ? '<button type="button" data-act="invstop">Stop</button>' : '<button type="submit" class="primary">Ask</button>'}
-      </form>
-      <p class="inv-foot">${a.live ? '🔒 Questions go only to xAI with your key. Grok bills each X or web search it makes.' : `🔒 Questions go only to ${esc(a.p.name)} with your key.`}
-        <button class="linkish" data-act="invexport">Export notes</button> · <button class="linkish danger" data-act="invdelete">Delete</button></p>
-    </div>`;
-  const sc = $('#invScroll');
-  if (sc) sc.scrollTop = sc.scrollHeight;
-}
-
-/** Asks the investigation's assistant. mode: '' (a question), 'updates' (what's new). */
-async function askInv(inv, question, mode = '', label) {
-  const a = invAssistant();
-  if (!a.key) { needKey(); return; }
-  if (inv.busy) return;
-  const pool = invPool(inv);
-  const articles = pool.slice(0, INV_ARTICLES);
-  const since = inv.xChecked || inv.created;
-  if (mode === 'updates') {
-    question = `What's new about this since ${new Date(since).toUTCString()}? Search X and the web for anything newer, and check the articles below. Lead with what changed; say plainly if nothing important did.`;
-    label = `𝕏 What's new since ${agoText(since)}?`;
-  }
-  const listing = articles.map((it, k) => `[${k + 1}] ${it.t} — ${S.feedById.get(it.f)?.title || ''}, ${new Date(it.d).toUTCString()}\n${safeUrl(it.l) || ''}\n${(it.s || '').slice(0, 300)}`).join('\n\n');
-  const system = `You are an open-source intelligence (OSINT) research assistant inside Sala Reader, an RSS reader. The reader is investigating: "${inv.query}".
-Today is ${new Date().toUTCString()}.
-Be precise and sceptical: separate what's confirmed (by officials or several independent sources) from claims and rumours, give dates and times, name who said what, and point out contradictions. Prefer primary sources.
-Cite the reader's articles by number in square brackets, like [2].${a.live ? ' You can search X and the web: do so when it helps, and give the link of every post or page you rely on (X posts as their x.com links, with the account name).' : ' You cannot browse; answer from the articles below and say when they don\'t cover something.'}
-Write plain text with short paragraphs, "- " bullets and **bold** for key facts. No tables.
-
-Articles in the reader about this (newest information may be on X or the web):
-${listing || '(none yet)'}`;
-  const history = inv.thread.filter((m) => !m.error).slice(-10).map((m) => ({ role: m.role, content: m.text }));
-  inv.thread.push({ role: 'user', text: question, label, at: Date.now() });
-  inv.busy = true;
-  inv.busyText = a.live ? (mode === 'youtube' ? 'Grok is searching YouTube…' : mode === 'updates' ? 'Grok is checking X and the web…' : 'Grok is reading and searching X and the web…') : `${a.p.name} is reading your articles…`;
-  inv.abort = new AbortController();
-  saveInvs();
-  if (S.invOpen === inv.id) renderInv();
-  let acc = '';
-  const live = () => {
-    const el = S.invOpen === inv.id && $('#invLive');
-    if (el) { el.innerHTML = formatInv(acc, articles); const sc = $('#invScroll'); if (sc && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 200) sc.scrollTop = sc.scrollHeight; }
-  };
-  try {
-    const messages = [...history, { role: 'user', content: question }];
-    let res;
-    if (a.live) {
-      const fromDate = mode === 'updates' ? new Date(since - 864e5).toISOString().slice(0, 10) : undefined;
-      const yt = mode === 'youtube' ? { x: false, webDomains: ['youtube.com', 'youtu.be'] } : {};
-      res = await askGrokLive({ apiKey: a.key, model: a.model, system, messages, fromDate, ...yt, onText: (t) => { acc += t; live(); }, signal: inv.abort.signal });
-    } else {
-      res = await askAI({ providerId: a.p.id, apiKey: a.key, model: a.model, system, messages, onText: (t) => { acc += t; live(); }, signal: inv.abort.signal });
-    }
-    inv.thread.push({ role: 'assistant', text: res.text, at: Date.now(), by: `${a.p.name} · ${res.model}`, articles: articles.map((it) => it.id), links: res.citations || [], searches: res.searches || 0 });
-    if (a.live) inv.xChecked = Date.now();
-  } catch (e) {
-    if (e?.name === 'AbortError') {
-      if (acc) inv.thread.push({ role: 'assistant', text: acc + '\n\n(stopped)', at: Date.now(), by: a.p.name, articles: articles.map((it) => it.id) });
-      else inv.thread.pop();
-    } else {
-      const msg = /dynamically imported module|Importing a module script failed/i.test(e.message) ? "Couldn't load the AI library. Check your connection or ad blocker and try again." : e.message;
-      inv.thread.push({ role: 'assistant', text: msg, at: Date.now(), error: true });
-    }
-  } finally {
-    inv.busy = false;
-    delete inv.abort;
-    saveInvs();
-    if (S.invOpen === inv.id) renderInv();
-    renderSidebar();
-  }
-}
-
-async function toggleInvFollow(inv, what) {
-  inv.follow ??= {};
-  const f = inv.follow;
-  try {
-    if (what === 'topic') {
-      const existing = f.topicId && S.topics.find((t) => t.id === f.topicId);
-      if (existing) { S.topics = S.topics.filter((t) => t.id !== existing.id); store.set('topics', S.topics); delete f.topicId; toast('Stopped following as an AI topic'); }
-      else { toast('Making an AI topic…'); const t = await createTopic(inv.query); t.name = inv.name; store.set('topics', S.topics); f.topicId = t.id; toast(`✨ “${inv.name}” is now an AI topic in the sidebar`); }
-    } else if (what === 'feed') {
-      if (f.feedId && S.feedById.get(f.feedId)) { unsubscribe(f.feedId); delete f.feedId; toast('Unsubscribed from the news search'); }
-      else { toast(`Adding a news search for “${inv.query}”…`); const feed = await addFeed(inv.query, 'Investigations'); f.feedId = feed.id; toast(`📰 Following news about “${inv.query}” (folder Investigations)`); }
-    } else if (what === 'x') {
-      if (!f.x && !grokKey()) { toast('Watching X needs a Grok (xAI) API key: add it in ⚙ Settings.', 5000); return; }
-      f.x = !f.x;
-      toast(f.x ? '𝕏 Watching X: Grok checks for news when you open this (every 30 minutes at most)' : 'Stopped watching X');
-    }
-  } catch (e) {
-    const existing = /already following this search/i.test(e.message) && S.feeds.find((x) => x.url === newsSearchUrl(inv.query));
-    if (existing) f.feedId = existing.id; else toast(e.message, 5000);
-  }
-  delete inv._pool;
-  saveInvs();
-  renderSidebar();
-  if (S.invOpen === inv.id) renderInv();
-}
-
-function exportInv(inv) {
-  const lines = [`# ${inv.name}`, '', `Investigation of “${inv.query}”, started ${fullTime(inv.created)}. Exported from Sala Reader ${fullTime(Date.now())}.`, ''];
-  for (const m of inv.thread) {
-    if (m.role === 'user') { lines.push(`## ${m.label || m.text}`, ''); continue; }
-    lines.push(m.text, '');
-    const arts = (m.articles || []).map((id) => S.byId.get(id) || S.starred[id]);
-    const cited = [...new Set([...m.text.matchAll(/\[(\d+)\]/g)].map((x) => +x[1]))].sort((x, y) => x - y);
-    const src = [...cited.map((n) => arts[n - 1] && `[${n}] ${arts[n - 1].t}: ${arts[n - 1].l}`).filter(Boolean), ...(m.links || []).map((l) => `- ${l.title || linkLabel(l.url)}: ${l.url}`)];
-    if (src.length) lines.push('Sources:', ...src, '');
-    if (m.by) lines.push(`_${m.by}, ${fullTime(m.at)}_`, '');
-  }
-  download(`${inv.name.replace(/[^\p{L}\p{N} _-]+/gu, '').trim().slice(0, 60) || 'investigation'}.md`, lines.join('\n'), 'text/markdown');
-}
-
-function invAction(act, btn) {
-  const inv = invById(S.invOpen);
-  if (!inv) return false;
-  switch (act) {
-    case 'invclose': closeInvestigation(); return true;
-    case 'invrename': { const n = prompt('Name this investigation', inv.name); if (n?.trim()) { inv.name = n.trim().slice(0, 80); saveInvs(); renderInv(); renderSidebar(); } return true; }
-    case 'invfollow': toggleInvFollow(inv, btn.dataset.what); return true;
-    case 'invupdates': askInv(inv, '', 'updates'); return true;
-    case 'invprompt': { const [kind, label, q] = INV_PROMPTS.filter(([x]) => !x || invAssistant().live)[+btn.dataset.k]; askInv(inv, q, kind === 'youtube' ? 'youtube' : '', label); return true; }
-    case 'invplay': {
-      // Plays in the panel from YouTube's no-cookie player, only when you ask.
-      const id = btn.dataset.yt;
-      if (/^[\w-]{11}$/.test(id)) btn.outerHTML = `<div class="yt-frame"><iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1" title="YouTube video" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>`;
-      return true;
-    }
-    case 'invstop': inv.abort?.abort(); return true;
-    case 'invexport': exportInv(inv); return true;
-    case 'invdelete':
-      if (confirm(`Delete the investigation “${inv.name}” and its notes? (Its AI topic and news feed, if any, stay.)`)) { S.invs = S.invs.filter((x) => x.id !== inv.id); saveInvs(); closeInvestigation(); }
-      return true;
-    default: return false;
-  }
-}
-
-/** Sidebar rows: each investigation with the count of new articles since you last looked. */
-function invSidebarHTML(active, count) {
-  if (!S.invs?.length) return '';
-  // Unread new articles in each (since you last opened it); the ones with news come first,
-  // the newest news on top, and ones you're caught up on drop below.
-  const rows = S.invs.map((inv) => {
-    const fresh = S.invOpen === inv.id ? [] : invNew(inv).filter((it) => !isRead(it.id));
-    return { inv, n: fresh.length, latest: fresh.reduce((m, it) => Math.max(m, it.d), 0) };
-  }).sort((a, b) => (b.n > 0) - (a.n > 0) || b.latest - a.latest || (b.inv.lastOpened || b.inv.created || 0) - (a.inv.lastOpened || a.inv.created || 0));
-  const total = rows.reduce((t, r) => t + r.n, 0);
-  const closed = folderClosed('__invs');
-  return `<div class="folder inv-group${closed ? ' closed' : ''}">
-    <div class="nav-section inv-section"><button class="twisty" data-folder="__invs" aria-expanded="${!closed}" aria-label="${closed ? 'Expand' : 'Collapse'} investigations"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14l-7 9z" fill="currentColor"/></svg></button><button class="linkish group-name" data-folder-toggle="__invs">Investigations</button>${closed ? count(total) : ''}</div>
-    <div class="folder-feeds">${rows.map(({ inv, n }) => `<a class="nav-item inv${S.invOpen === inv.id ? ' active' : ''}" data-hue="${hueOf('i' + inv.id)}" href="#" data-inv="${esc(inv.id)}"><span class="ico">🕵️</span><span class="name">${esc(inv.name)}</span>${inv.follow?.x ? '<span class="muted" title="Watching X">𝕏</span>' : ''}${count(n)}</a>`).join('')}</div></div>`;
-}
-
-// ---------- learning what you like (🎯 For you), all on this device ----------
-// Opening, starring, keeping and highlighting an article teach the reader what
-// you like; skipping teaches it what you don't. It weighs the feed, the
-// headline's words and (when the AI search data is loaded) the meaning.
-
-const LOG_MAX = 6000;
-/** A short history of what you did (for the weekly recap): [time, article, feed, kind]. */
-function logEvent(kind, it) {
-  S.log.push([Date.now(), it?.id || '', it?.f || '', kind]);
-  if (S.log.length > LOG_MAX) S.log = S.log.slice(-LOG_MAX);
-  saveSoon('log', () => S.log);
-}
-function teach(it, w) {
-  if (!it || !w) return;
-  learn(S.taste, it, w, S.vectors.get(it.id), modelKey());
-  saveSoon('taste', () => S.taste);
-  S.forYouCache = null;
-}
-const bump = (k, n = 1) => { S.stats[k] = (S.stats[k] || 0) + n; saveSoon('stats', () => S.stats); };
-
-/** You opened (or read through) an article: counted once per article. */
-function noteOpened(it) {
-  if (!it) return;
-  teach(it, 1);
-  logEvent('o', it);
-  bump('opened');
-  S.stats.feedsRead ??= {};
-  S.stats.feedsRead[it.f] = (S.stats.feedsRead[it.f] || 0) + 1;
-  const h = hourIn();
-  if (h < 5) bump('owl'); else if (h < 7) bump('bird');
-  const lang = detectLang(`${it.t} ${it.s || ''}`, S.feedById.get(it.f)?.lang || '');
-  if (lang) { S.stats.langs ??= {}; S.stats.langs[lang] = (S.stats.langs[lang] || 0) + 1; }
-  checkBadges();
-}
-
-/** Unread articles from the last week, best for you first (at most 4 per feed in a row of 150). */
-function forYou() {
-  const key = `${S.version}|${S.taste.n}|${modelKey()}`;
-  if (S.forYouCache?.key === key) return S.forYouCache.items;
-  const now = Date.now();
-  // The last week's unread (or, when that's thin, everything unread).
-  let pool = [];
-  for (const it of S.uniq) {
-    if (now - it.d > 7 * 864e5) break;
-    if (!isRead(it.id)) pool.push(it);
-    if (pool.length >= 4000) break;
-  }
-  if (pool.length < 40) pool = S.uniq.filter((it) => !isRead(it.id)).slice(0, 4000);
-  const m = modelKey();
-  const scored = pool.map((it) => [it, tasteScore(S.taste, it, S.vectors.get(it.id), m, now)]).sort((a, b) => b[1] - a[1]);
-  const perFeed = new Map();
-  const items = [];
-  for (const [it] of scored) {
-    const n = perFeed.get(it.f) || 0;
-    if (n >= 4) continue;
-    perFeed.set(it.f, n + 1);
-    items.push(it);
-    if (items.length >= 150) break;
-  }
-  S.forYouCache = { key, items };
-  return items;
-}
-
-/** For Home and the sidebar: the last answer at once, worked out again when the page is idle. */
-function whenIdle(name, work) {
-  S.idleJobs ??= {};
-  if (S.idleJobs[name]) return;
-  S.idleJobs[name] = setTimeout(() => {
-    S.idleJobs[name] = 0;
-    work();
-    renderSidebar();
-    if (S.view.type === 'home') refreshHome();
-  }, 1200);
-}
-function forYouSoon() {
-  if (S.forYouCache?.key === `${S.version}|${S.taste.n}|${modelKey()}`) return S.forYouCache.items;
-  if (!S.forYouCache) return forYou(); // the first time: right away
-  whenIdle('foryou', forYou);
-  return S.forYouCache.items;
-}
-
-// ---------- 🧵 developing stories: the same news from several feeds ----------
-
-function stories() {
-  if (S.storyCache?.key === S.version) return S.storyCache.list;
-  const list = clusterStories(S.uniq, (id) => S.vectors.get(id));
-  S.storyCache = { key: S.version, list };
-  return list;
-}
-function storiesSoon() {
-  if (S.storyCache?.key === S.version) return S.storyCache.list;
-  if (!S.storyCache) return stories();
-  whenIdle('stories', stories);
-  return S.storyCache.list;
-}
-const storyUnread = (st) => st.items.reduce((n, i) => n + (isRead(i.id) ? 0 : 1), 0);
-
-function storyHTML(st) {
-  const feeds = [...new Set(st.items.map((i) => i.f))];
-  const unread = storyUnread(st);
-  const lead = st.lead;
-  const dt = (t) => fmtTime(t, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
-  return `<details class="story${unread ? '' : ' read'}" data-story="${esc(st.id)}"><summary>
-      ${safeUrl(lead.i) ? `<img src="${esc(safeUrl(lead.i))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
-      <span class="story-main"><span class="story-t">${esc(lead.t)}</span>
-      <span class="story-meta">${feeds.slice(0, 6).map((f) => avatar(S.feedById.get(f))).join('')} ${st.feeds} sources · ${st.items.length} articles${unread ? ` · <b>${unread} unread</b>` : ''} · updated ${agoText(st.last)}</span></span></summary>
-    <ol class="timeline">${st.items.map((i) => `<li class="${isRead(i.id) ? 'read' : ''}"><time datetime="${new Date(i.d).toISOString()}">${esc(dt(i.d))}</time> <a href="#/feed/${esc(i.f)}" data-open="${esc(i.id)}">${esc(i.t)}</a> <span class="muted">· ${esc(S.feedById.get(i.f)?.title || '')}</span></li>`).join('')}</ol>
-    <div class="story-actions">${unread ? `<button data-act="storyread" data-story="${esc(st.id)}">✓ Mark the story read</button>` : ''}<button data-act="storyinv" data-story="${esc(st.id)}" class="ai" title="Dig into this story with an AI assistant on the side">🕵️ Investigate</button></div>
-  </details>`;
-}
-
-function renderStories() {
-  const list = stories();
-  const want = S.openStory;
-  S.openStory = null;
-  if (want) setTimeout(() => { const d = document.querySelector(`details.story[data-story="${CSS.escape(want)}"]`); if (d) { d.open = true; d.scrollIntoView({ block: 'start' }); bump('stories'); checkBadges(); } }, 0);
-  $('#list').innerHTML = list.length
-    ? `<div class="stories">${list.slice(0, 40).map(storyHTML).join('')}</div>`
-    : `<div class="empty"><p class="big">🧵</p><p>No developing stories right now. When several of your feeds cover the same news, it shows up here as one story with a timeline.</p>${S.vectorsState === 'loading' ? '<p class="muted">Matching articles by meaning…</p>' : ''}</div>`;
-}
-
-// ---------- 🔇 mute by meaning ----------
-
-const MUTE_SIM = 0.5; // stricter than topics: muting too much is worse than too little
-const muteVec = (m) => { const a = modelKey() === 'multi' ? m.qvm : m.qv; return a ? Float32Array.from(a) : null; };
-
-/** Articles matching a muted subject (by its words, or by meaning when the AI data is loaded). */
-function mutedIds(mutes = S.mutes) {
-  if (!mutes?.length) return null;
-  const ms = mutes.map((m) => {
-    const q = m.q.trim();
-    return { phrase: wordRe(q), words: q.split(/\s+/).filter((w) => w.length > 2).map(wordRe), v: muteVec(m) };
-  });
-  const out = new Set();
-  for (const it of S.items) {
-    const hay = `${it.t} ${it.s || ''}`;
-    const v = S.vectors.get(it.id);
-    for (const m of ms) {
-      if (m.phrase.test(hay) || (m.words.length > 1 && m.words.every((w) => w.test(hay))) || (m.v && v && dot(m.v, v) >= MUTE_SIM)) { out.add(it.id); break; }
-    }
-  }
-  return out;
-}
-
-function openMute(prefill = '') {
-  $('#muteInput').value = prefill;
-  $('#muteStatus').textContent = '';
-  renderMutes();
-  $('#muteDialog').showModal();
-  $('#muteInput').focus();
-}
-
-function renderMutes() {
-  const counts = new Map(S.mutes.map((m) => [m.id, mutedIds([m])?.size || 0]));
-  $('#muteList').innerHTML = S.mutes.length
-    ? S.mutes.map((m) => `<li><span class="name">🔇 ${esc(m.q)}</span><span class="muted">${counts.get(m.id) ? `hiding ${counts.get(m.id)} now` : 'nothing right now'}${muteVec(m) ? '' : ' · by its words'}</span><button type="button" class="ghost" data-unmute="${esc(m.id)}" aria-label="Unmute ${esc(m.q)}">Unmute</button></li>`).join('')
-    : '<li class="muted">Nothing muted yet.</li>';
-}
-
-async function addMute(q) {
-  q = q.trim();
-  if (!q) return;
-  if (S.mutes.some((m) => m.q.toLowerCase() === q.toLowerCase())) { $('#muteStatus').textContent = 'Already muted.'; return; }
-  const m = { id: hash(q + Date.now()), q };
-  S.mutes.push(m);
-  store.set('mutes', S.mutes);
-  bump('mutes');
-  checkBadges();
-  $('#muteInput').value = '';
-  rebuild(); render(); renderMutes();
-  const status = $('#muteStatus');
-  status.textContent = `Muted “${q}”. Teaching the AI what it means…`;
-  try {
-    const [v] = await embed([q], (p) => { status.textContent = `Downloading the AI model (first time only)… ${Math.round(p * 100)}%`; });
-    m[modelKey() === 'multi' ? 'qvm' : 'qv'] = Array.from(v, (x) => +x.toFixed(4));
-    store.set('mutes', S.mutes);
-    await loadVectors();
-    rebuild(); render(); renderMutes();
-    status.textContent = `Muted “${q}”, by meaning too.`;
-  } catch (e) {
-    console.warn('Mute vector', e);
-    status.textContent = `Muted “${q}” by its words (the AI model couldn't load).`;
-  }
-}
-
-function unmute(id) {
-  S.mutes = S.mutes.filter((m) => m.id !== id);
-  store.set('mutes', S.mutes);
-  rebuild(); render(); renderMutes();
-}
-
-// ---------- 🧹 tidy up: feeds you never open ----------
-
-const TIDY_DAYS = 21;
-function tidyTips() {
-  const since = S.stats.since || Date.now();
-  if (Date.now() - since < TIDY_DAYS * 864e5) return [];
-  const keep = new Set(S.settings.tidyKeep || []);
-  const counts = new Map();
-  for (const it of S.items) if (it.d > since) counts.set(it.f, (counts.get(it.f) || 0) + 1);
-  const starredFeeds = new Set(Object.values(S.starred).map((s) => s.f));
-  return S.feeds
-    .filter((f) => !f.retired && !keep.has(f.id) && (counts.get(f.id) || 0) >= 8 && !S.stats.feedsRead?.[f.id] && !starredFeeds.has(f.id))
-    .map((f) => ({ f, n: counts.get(f.id) }))
-    .sort((a, b) => b.n - a.n);
-}
-
-function tidyHTML() {
-  if ((S.settings.tidySnooze || 0) > Date.now()) return '';
-  const tips = tidyTips();
-  if (!tips.length) return '';
-  const days = Math.round((Date.now() - S.stats.since) / 864e5);
-  return `<section class="tidy" aria-labelledby="tidyH"><h2 class="home-h" id="tidyH">🧹 Tidy up</h2>
-    <p>You haven't opened anything from ${tips.length === 1 ? 'this feed' : `these ${tips.length} feeds`} in ${days} days. Unsubscribe to keep your reader for what you read.</p>
-    <ul class="tidy-list">${tips.slice(0, 10).map(({ f, n }) => `<li><label class="check"><input type="checkbox" data-tidy="${esc(f.id)}" checked> ${avatar(f)} <span class="name">${esc(f.title)}</span> <span class="muted">${n} articles</span></label></li>`).join('')}</ul>
-    <div class="buttons left"><button data-act="tidyunsub" class="danger">Unsubscribe from selected</button><button data-act="tidykeep" class="ghost">Keep them</button><button data-act="tidylater" class="ghost">Not now</button></div></section>`;
-}
-
-function tidyAction(act) {
-  const boxes = [...document.querySelectorAll('[data-tidy]')];
-  if (act === 'tidyunsub') {
-    const ids = boxes.filter((b) => b.checked).map((b) => b.dataset.tidy);
-    if (!ids.length) { toast('Tick the feeds to unsubscribe from'); return; }
-    for (const id of ids) unsubscribe(id);
-    bump('tidied', ids.length);
-    checkBadges();
-    toast(`Unsubscribed from ${ids.length} feed${ids.length === 1 ? '' : 's'}`);
-  } else if (act === 'tidykeep') {
-    S.settings.tidyKeep = [...new Set([...(S.settings.tidyKeep || []), ...boxes.map((b) => b.dataset.tidy)])];
-    saveSettings();
-  } else {
-    S.settings.tidySnooze = Date.now() + 14 * 864e5;
-    saveSettings();
-  }
-  render();
-}
-
-// ---------- 🖍 highlights and notes ----------
-
-/** Wraps the first place `text` appears in `box` (ignoring spacing and case) in <mark>s. */
-function markText(box, text, note) {
-  const nodes = [];
-  const map = [];
-  let hay = '';
-  let space = true;
-  const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
-  for (let n; (n = walker.nextNode());) {
-    const k = nodes.push(n) - 1;
-    const s = n.data;
-    for (let i = 0; i < s.length; i++) {
-      if (/\s/.test(s[i])) { if (space) continue; hay += ' '; space = true; } else { hay += s[i].toLowerCase(); space = false; }
-      map.push([k, i]);
-    }
-  }
-  const needle = text.replace(/\s+/g, ' ').trim().toLowerCase();
-  const at = needle ? hay.indexOf(needle) : -1;
-  if (at < 0) return false;
-  const [k0, o0] = map[at];
-  const [k1, o1] = map[at + needle.length - 1];
-  for (let k = k1; k >= k0; k--) {
-    const node = nodes[k];
-    const a = k === k0 ? o0 : 0;
-    const b = k === k1 ? o1 + 1 : node.data.length;
-    if (!node.data.slice(a, b).trim()) continue;
-    const mid = a > 0 ? node.splitText(a) : node;
-    if (b - a < mid.data.length) mid.splitText(b - a);
-    const mark = document.createElement('mark');
-    mark.className = note ? 'hl has-note' : 'hl';
-    if (note) mark.title = note;
-    mid.replaceWith(mark);
-    mark.append(mid);
-  }
-  return true;
-}
-
-function applyHighlights(box, id) {
-  if (!box) return;
-  for (const m of box.querySelectorAll('mark.hl')) m.replaceWith(...m.childNodes);
-  box.normalize();
-  for (const h of S.highlights[id]?.list || []) markText(box, h.x, h.n);
-}
-
-function updateHlBar() {
-  const bar = $('#hlBar');
-  const sel = getSelection();
-  const hide = () => { bar.hidden = true; S.hlPending = null; };
-  if (!sel || sel.isCollapsed || !sel.rangeCount) return hide();
-  const r = sel.getRangeAt(0);
-  const anc = r.commonAncestorContainer.nodeType === 1 ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
-  const box = anc?.closest('[data-content]');
-  const text = sel.toString().replace(/\s+/g, ' ').trim();
-  const id = box?.closest('article.entry')?.dataset.id;
-  if (!box || !id || text.length < 3 || text.length > 2000) return hide();
-  S.hlPending = { id, text, box };
-  bar.hidden = false;
-  const rect = r.getBoundingClientRect();
-  const top = rect.top - bar.offsetHeight - 10;
-  bar.style.top = `${top < 60 ? rect.bottom + 10 : top}px`;
-  bar.style.left = `${Math.max(8, Math.min(innerWidth - bar.offsetWidth - 8, rect.left + rect.width / 2 - bar.offsetWidth / 2))}px`;
-}
-
-function saveHighlight(withNote) {
-  const p = S.hlPending;
-  const it = p && (S.byId.get(p.id) || S.starred[p.id]);
-  if (!it) return;
-  const finish = (note) => {
-    const rec = (S.highlights[p.id] ??= { t: it.t, l: it.l, f: S.feedById.get(it.f)?.title || '', d: it.d, list: [] });
-    rec.list.push({ x: p.text.slice(0, 2000), n: (note || '').trim(), at: Date.now() });
-    rec.at = Date.now();
-    store.set('highlights', S.highlights);
-    getSelection()?.removeAllRanges();
-    $('#hlBar').hidden = true;
-    applyHighlights(p.box, p.id);
-    teach(it, 2);
-    logEvent('h', it);
-    bump('highlights');
-    checkBadges();
-    renderSidebar();
-    toast(note ? '📝 Note saved in 🖍 Highlights' : '🖍 Highlighted · find it in 🖍 Highlights');
-  };
-  if (withNote) openNote(p.text, '', finish); else finish('');
-}
-
-let noteDone = null;
-function openNote(quote, current, done) {
-  $('#noteQuote').textContent = quote;
-  $('#noteText').value = current;
-  noteDone = done;
-  $('#noteDialog').showModal();
-  $('#noteText').focus();
-}
-
-function highlightCount() { let n = 0; for (const r of Object.values(S.highlights)) n += r.list?.length || 0; return n; }
-
-function renderHighlights() {
-  const recs = Object.entries(S.highlights).filter(([, r]) => r.list?.length).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
-  $('#list').innerHTML = recs.length
-    ? `<div class="hl-list">${recs.map(([id, r]) => `<section class="hl-art">
-        <h2>${S.byId.has(id) || S.starred[id] ? `<a href="#" data-open="${esc(id)}">${esc(r.t)}</a>` : `<a href="${esc(safeUrl(r.l) || '#')}" target="_blank" rel="noopener noreferrer">${esc(r.t)} ↗</a>`}</h2>
-        <p class="muted">${esc(r.f)}${r.d ? ` · ${esc(fmtTime(r.d, { dateStyle: 'medium' }))}` : ''}</p>
-        ${r.list.map((h, i) => `<blockquote class="hl-q"><p><mark class="hl">${esc(h.x)}</mark></p>${h.n ? `<p class="hl-note">📝 ${esc(h.n)}</p>` : ''}<p class="hl-actions"><button class="linkish" data-act="hlnote" data-id="${esc(id)}" data-i="${i}">${h.n ? '✎ Edit note' : '📝 Add a note'}</button> · <button class="linkish" data-act="hldel" data-id="${esc(id)}" data-i="${i}">Delete</button></p></blockquote>`).join('')}
-      </section>`).join('')}</div>`
-    : `<div class="empty"><p class="big">🖍</p><p>Select text in any article to highlight it or add a note. Everything you save shows up here, and in your backups.</p></div>`;
-}
-
-function exportHighlights() {
-  const recs = Object.values(S.highlights).filter((r) => r.list?.length).sort((a, b) => (b.at || 0) - (a.at || 0));
-  let md = `# Highlights from Sala Reader\n\n_Exported ${fullTime(Date.now())}_\n\n`;
-  for (const r of recs) {
-    md += `## [${r.t.replace(/[[\]]/g, '')}](${safeUrl(r.l) || ''})\n\n_${r.f}${r.d ? ` · ${fmtTime(r.d, { dateStyle: 'medium' })}` : ''}_\n\n`;
-    for (const h of r.list) md += `> ${h.x.replace(/\n/g, '\n> ')}\n\n${h.n ? `${h.n}\n\n` : ''}`;
-  }
-  download(`salareader-highlights-${today()}.md`, md, 'text/markdown');
-}
-
-function highlightAction(act, btn) {
-  const rec = S.highlights[btn.dataset.id];
-  const i = +btn.dataset.i;
-  if (!rec?.list[i]) return;
-  if (act === 'hldel') {
-    rec.list.splice(i, 1);
-    if (!rec.list.length) delete S.highlights[btn.dataset.id];
-    store.set('highlights', S.highlights);
-    render();
-  } else {
-    openNote(rec.list[i].x, rec.list[i].n || '', (note) => { rec.list[i].n = note.trim(); store.set('highlights', S.highlights); render(); });
-  }
-}
-
-// ---------- ⚡ swipe rounds: sort your unread fast, and teach For you ----------
-
-let tri = null;
-let triTimer = 0;
-function openTriage() {
-  const pool = forYou().filter((i) => !isRead(i.id)).slice(0, 20);
-  if (!pool.length) { toast('Nothing unread to sort. 🎉'); return; }
-  tri = { pool, i: 0, kept: [], skipped: 0, start: Date.now() };
-  const d = $('#triageDialog');
-  if (!d.open) d.showModal();
-  triCard();
-  clearInterval(triTimer);
-  triTimer = setInterval(() => { if (!d.open) { clearInterval(triTimer); return; } if (tri && tri.i < tri.pool.length) $('#triTime').textContent = `⏱ ${Math.floor((Date.now() - tri.start) / 1000)} s`; }, 250);
-}
-
-function triCard() {
-  const stage = $('#triStage');
-  if (tri.i >= tri.pool.length) { triDone(); return; }
-  const it = tri.pool[tri.i];
-  const f = S.feedById.get(it.f);
-  $('#triProg').textContent = `${tri.i + 1} / ${tri.pool.length}`;
-  $('#triBtns').hidden = false;
-  $('#triageDialog .tri-hint').hidden = false;
-  stage.innerHTML = `<article class="tri-card" data-id="${esc(it.id)}" aria-live="polite">
-    ${safeUrl(it.i) ? `<img src="${esc(safeUrl(it.i))}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
-    <div class="tri-body"><p class="tri-src">${avatar(f)} ${esc(f?.title || '')} · ${ago(it.d)}</p><h2>${esc(it.t)}</h2><p class="tri-snip">${esc((it.s || '').slice(0, 300))}</p></div>
-    <span class="tri-stamp keep" aria-hidden="true">KEEP</span><span class="tri-stamp skip" aria-hidden="true">SKIP</span></article>`;
-  const card = stage.firstElementChild;
-  let drag = null;
-  card.addEventListener('pointerdown', (e) => {
-    if (e.button) return;
-    drag = { x: e.clientX, dx: 0 };
-    card.setPointerCapture(e.pointerId);
-    card.classList.add('dragging');
-  });
-  card.addEventListener('pointermove', (e) => {
-    if (!drag) return;
-    drag.dx = e.clientX - drag.x;
-    card.style.transform = `translateX(${drag.dx}px) rotate(${drag.dx / 18}deg)`;
-    card.style.setProperty('--keep', Math.max(0, Math.min(1, drag.dx / 110)));
-    card.style.setProperty('--skip', Math.max(0, Math.min(1, -drag.dx / 110)));
-  });
-  const end = () => {
-    if (!drag) return;
-    const dx = drag.dx;
-    drag = null;
-    card.classList.remove('dragging');
-    if (dx > 100) triAct('keep');
-    else if (dx < -100) triAct('skip');
-    else { card.style.transform = ''; card.style.setProperty('--keep', 0); card.style.setProperty('--skip', 0); }
-  };
-  card.addEventListener('pointerup', end);
-  card.addEventListener('pointercancel', end);
-}
-
-function triAct(kind) {
-  const it = tri?.pool[tri.i];
-  if (!it) return;
-  if (kind === 'readkept') { $('#triageDialog').close(); go('#/kept'); return; }
-  bump('swipes');
-  logEvent('w', it);
-  if (kind === 'open') {
-    tri.kept.push(it.id);
-    S.kept = tri.kept; store.set('kept', S.kept);
-    $('#triageDialog').close();
-    openItemAnywhere(it.id);
-    return;
-  }
-  if (kind === 'skip') { teach(it, -1.5); markRead(it.id); tri.skipped++; }
-  else {
-    if (kind === 'star' && !S.starred[it.id]) toggleStar(it.id); else teach(it, 2);
-    tri.kept.push(it.id);
-    S.kept = tri.kept; store.set('kept', S.kept);
-  }
-  const card = $('#triStage .tri-card');
-  card?.classList.add(kind === 'skip' ? 'fly-left' : 'fly-right');
-  tri.i++;
-  setTimeout(triCard, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180);
-}
-
-function triDone() {
-  const ms = Date.now() - tri.start;
-  const n = tri.pool.length;
-  let best = false;
-  if (n === 20 && (!S.stats.bestRound || ms < S.stats.bestRound)) { S.stats.bestRound = ms; best = true; saveSoon('stats', () => S.stats); }
-  bump('rounds');
-  checkBadges();
-  $('#triBtns').hidden = true;
-  $('#triageDialog .tri-hint').hidden = true;
-  $('#triProg').textContent = 'Done';
-  $('#triTime').textContent = '';
-  const secs = Math.round(ms / 1000);
-  $('#triStage').innerHTML = `<div class="tri-done" role="status"><p class="big" aria-hidden="true">${tri.skipped === n ? '🧹' : '⚡'}</p><h2>Round done!</h2>
-    <p>Sorted <b>${n}</b> in <b>${secs} s</b>${best && S.stats.rounds > 1 ? ' · 🏆 new personal best' : ''}.</p>
-    <p class="muted">${tri.skipped} skipped · ${tri.kept.length} kept for later. Every swipe teaches 🎯 For you what you like.</p>
-    <div class="buttons">${tri.kept.length ? `<button type="button" class="primary" data-tri="readkept">Read the ${tri.kept.length} kept →</button>` : ''}<button type="button" data-tri="again">Another round</button><button type="button" class="ghost" data-close>Done</button></div></div>`;
-  $('#triStage .tri-done button')?.focus();
-}
-
-// ---------- 📊 the weekly recap and 🏅 achievements ----------
-
-function checkBadges() {
-  S.stats.bestStreak = Math.max(S.stats.bestStreak || 0, streak());
-  const fresh = newBadges(S.stats, S.badges);
-  if (!fresh.length) return;
-  for (const b of fresh) S.badges[b.id] = Date.now();
-  store.set('badges', S.badges);
-  saveSoon('stats', () => S.stats);
-  const el = $('#badgeToast');
-  el.innerHTML = fresh.length === 1
-    ? `<span class="b-ico" aria-hidden="true">${fresh[0].icon}</span><span><b>Achievement unlocked: ${esc(fresh[0].name)}</b><br>${esc(fresh[0].desc)}</span>`
-    : `<span class="b-ico" aria-hidden="true">🏅</span><span><b>${fresh.length} achievements unlocked</b><br>${fresh.map((b) => `${b.icon} ${esc(b.name)}`).join(' · ')}</span>`;
-  el.hidden = false;
-  el.classList.remove('show');
-  void el.offsetWidth;
-  el.classList.add('show');
-  clearTimeout(S.badgeTimer);
-  S.badgeTimer = setTimeout(() => { el.classList.remove('show'); setTimeout(() => { el.hidden = true; }, 300); }, 5000);
-}
-
-function recapData() {
-  const now = new Date();
-  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-  const start = end - 7 * 864e5;
-  const within = (t, a, b) => t >= a && t < b;
-  const week = S.log.filter((e) => within(e[0], start, end));
-  const opens = week.filter((e) => e[3] === 'o');
-  const prevOpens = S.log.filter((e) => e[3] === 'o' && within(e[0], start - 7 * 864e5, start)).length;
-  const readN = Object.values(S.read).filter((t) => within(t, start, end)).length;
-  const days = Array.from({ length: 7 }, (_, k) => {
-    const a = start + k * 864e5;
-    return { label: fmtTime(a + 6 * 36e5, { weekday: 'short' }), n: opens.filter((e) => within(e[0], a, a + 864e5)).length };
-  });
-  const tally = (keys) => { const m = new Map(); for (const k of keys) if (k) m.set(k, (m.get(k) || 0) + 1); return [...m].sort((a, b) => b[1] - a[1]); };
-  const feeds = tally(opens.map((e) => e[2])).map(([f, n]) => [S.feedById.get(f)?.title || 'A feed you left', n]);
-  const topics = [];
-  const langs = [];
-  const fmOf = new Map();
-  for (const e of opens) {
-    const it = S.byId.get(e[1]) || S.starred[e[1]];
-    if (!it) continue;
-    let fm = fmOf.get(it.f);
-    if (!fm) { const f = S.feedById.get(it.f); fm = { lang: f?.lang || '', folders: f ? feedFolders(f) : [] }; fmOf.set(it.f, fm); }
-    for (const id of classify(it, fm)) { if (id.startsWith('topic:')) topics.push(id); else if (id.startsWith('lang:')) langs.push(id); }
-  }
-  const hours = tally(opens.map((e) => String(hourIn(e[0]))));
-  const fmt = (t, o) => fmtTime(t, o);
-  return {
-    start, end,
-    range: `${fmt(start, { month: 'short', day: 'numeric' })} – ${fmt(end - 1, { month: 'short', day: 'numeric', year: 'numeric' })}`,
-    opened: opens.length, prevOpens, readN, days, feeds: feeds.slice(0, 5),
-    topics: tally(topics).slice(0, 5).map(([id, n]) => [smartInfo(id), n]).filter(([i]) => i),
-    langs: tally(langs).map(([id, n]) => [smartInfo(id), n]).filter(([i]) => i),
-    stars: week.filter((e) => e[3] === 's').length,
-    highlights: week.filter((e) => e[3] === 'h').length,
-    swipes: week.filter((e) => e[3] === 'w').length,
-    hour: hours[0] ? +hours[0][0] : null,
-    badges: Object.entries(S.badges).filter(([, t]) => within(t, start, end)).map(([id]) => BADGES.find((b) => b.id === id)).filter(Boolean),
-    streak: streak(),
-  };
-}
-
-function renderRecap() {
-  const r = recapData();
-  const max = Math.max(1, ...r.days.map((d) => d.n));
-  const change = r.prevOpens ? Math.round(((r.opened - r.prevOpens) / r.prevOpens) * 100) : null;
-  const mostHour = r.hour == null ? '' : hourText(r.hour);
-  const earned = BADGES.filter((b) => S.badges[b.id]).length;
-  $('#list').innerHTML = `<section class="recap">
-    <div class="recap-hero">
-      <p class="recap-big"><b>${r.opened}</b> article${r.opened === 1 ? '' : 's'} read</p>
-      <p>${change == null ? (r.opened ? 'Your first week with the recap.' : 'Open articles this week and your recap fills up.') : change >= 0 ? `▲ ${change}% more than the week before` : `▼ ${-change}% fewer than the week before`}${r.readN > r.opened ? ` · ${r.readN} marked read in all` : ''}</p>
-      <div class="bars" role="img" aria-label="Articles read each day: ${r.days.map((d) => `${d.label} ${d.n}`).join(', ')}">${r.days.map((d) => `<span class="bar"><span class="fill" style="height:${Math.round((d.n / max) * 100)}%"></span><span class="n">${d.n || ''}</span><span class="lbl">${esc(d.label)}</span></span>`).join('')}</div>
-    </div>
-    <div class="recap-grid">
-      <div class="recap-tile"><h3>Top feeds</h3>${r.feeds.length ? `<ol>${r.feeds.map(([t, n]) => `<li>${esc(t)} <span class="muted">${n}</span></li>`).join('')}</ol>` : '<p class="muted">Nothing yet</p>'}</div>
-      <div class="recap-tile"><h3>Top topics</h3>${r.topics.length ? `<ol>${r.topics.map(([i, n]) => `<li>${i.icon} ${esc(i.name)} <span class="muted">${n}</span></li>`).join('')}</ol>` : '<p class="muted">Nothing yet</p>'}</div>
-      <div class="recap-tile"><h3>This week</h3><ul class="plain">
-        <li>🔥 ${r.streak}-day streak</li>
-        ${r.langs.length ? `<li>🌐 ${r.langs.map(([i]) => esc(i.name)).join(', ')}</li>` : ''}
-        ${mostHour ? `<li>🕐 You read most around ${esc(mostHour)}</li>` : ''}
-        <li>⭐ ${r.stars} starred · 🖍 ${r.highlights} highlights · ⚡ ${r.swipes} swipes</li></ul></div>
-    </div>
-    <h2 class="home-h">🏅 Achievements <span class="muted">${earned} of ${BADGES.length}</span></h2>
-    <ul class="badges">${BADGES.map((b) => `<li class="${S.badges[b.id] ? 'on' : 'off'}" title="${esc(b.desc)}"><span class="b-ico" aria-hidden="true">${S.badges[b.id] ? b.icon : '🔒'}</span><span><b>${esc(b.name)}</b><span class="muted">${esc(b.desc)}${S.badges[b.id] ? ` · ${esc(fmtTime(S.badges[b.id], { dateStyle: 'medium' }))}` : ''}</span></span></li>`).join('')}</ul>
-  </section>`;
-}
-
-/** The recap as a picture: saved, or shared through the device's share sheet. */
-async function recapImage(shareIt) {
-  const r = recapData();
-  const canvas = document.createElement('canvas');
-  drawRecap(canvas, { range: r.range, opened: r.opened, days: r.days, topFeed: r.feeds[0]?.[0], topTopic: r.topics[0] ? `${r.topics[0][0].icon} ${r.topics[0][0].name}` : '', streak: r.streak, badges: BADGES.filter((b) => S.badges[b.id]).length });
-  const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
-  const name = `salareader-week-${today()}.png`;
-  const file = new File([blob], name, { type: 'image/png' });
-  if (shareIt && navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: 'My week in reading' }); return; } catch (e) { if (e.name === 'AbortError') return; }
-  }
-  download(name, blob, 'image/png');
-}
-
-function recapLineHTML() {
-  const r = recapData();
-  const earned = BADGES.filter((b) => S.badges[b.id]).length;
-  return `<a class="recap-line" href="#/recap"><span aria-hidden="true">📊</span><span><b>Your week:</b> ${r.opened} article${r.opened === 1 ? '' : 's'} read · 🔥 ${r.streak} · 🏅 ${earned} of ${BADGES.length} achievements</span><span class="go" aria-hidden="true">→</span></a>`;
-}
-
 // ---------- fun ----------
 
 function celebrate() {
@@ -3787,7 +2895,7 @@ function celebrate() {
 
 // ---------- dialogs ----------
 
-function openSettings() {
+export function openSettings() {
   const d = $('#settingsDialog');
   S.settingsAtOpen = { threshold: S.settings.threshold, relayMode: S.settings.relayMode, aiModel: modelKey() };
   $('#themeSel').value = S.settings.theme;
@@ -3829,14 +2937,14 @@ function renderAISettings() {
   $('#modelStatus').textContent = '';
 }
 
-function applyTheme() {
+export function applyTheme() {
   const t = S.settings.theme;
   try { localStorage.setItem('sr.theme', t); } catch { /* blocked: the theme just applies a moment later */ }
   if (t === 'auto') delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = t;
 }
 
-function download(name, text, type) {
+export function download(name, text, type) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = name;
@@ -3845,7 +2953,7 @@ function download(name, text, type) {
 }
 
 /** OPML of all your feeds, or of one folder (to share it). Only feed addresses and names, nothing about your reading. */
-function exportOPML(onlyFolder) {
+export function exportOPML(onlyFolder) {
   const folders = new Map();
   for (const f of S.feeds) for (const k of feedFolders(f)) {
     if (k === RETIRED || (onlyFolder && k !== onlyFolder)) continue;
@@ -3860,122 +2968,10 @@ function exportOPML(onlyFolder) {
   download(fileName, `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head><title>${onlyFolder ? esc(onlyFolder) : 'Sala Reader subscriptions'}</title></head>\n  <body>\n${body}\n  </body>\n</opml>\n`, 'text/x-opml');
 }
 
-// ---------- backup: move everything to another device ----------
-
-const BACKUP_KEYS = ['subs', 'read', 'starred', 'topics', 'investigations', 'collapsed', 'days', 'settings', 'mutes', 'highlights', 'taste', 'stats', 'badges', 'log'];
-const isPerFeedKey = (k) => k.startsWith('own:') || k.startsWith('vec:');
-
-async function buildBackup(includeKeys) {
-  await flush();
-  const data = {};
-  for (const k of BACKUP_KEYS) if (store.get(k) !== undefined) data[k] = store.get(k);
-  data.ownItems = {};
-  for (const k of store.keys()) if (k.startsWith('own:')) data.ownItems[k.slice(4)] = store.get(k);
-  if (data.settings && !includeKeys) { data.settings = { ...data.settings, keys: {}, relayToken: '' }; }
-  return { app: 'salareader', version: 1, exported: new Date().toISOString(), includesKeys: !!includeKeys, data };
-}
-
-async function exportBackup(includeKeys) {
-  const backup = await buildBackup(includeKeys);
-  download(`salareader-backup-${today()}.json`, JSON.stringify(backup), 'application/json');
-  toast(includeKeys ? 'Backup saved, including your API keys: keep the file private' : 'Backup saved (API keys left out)', 4000);
-}
-
-const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
-
-async function importBackup(file) {
-  let backup;
-  try { backup = JSON.parse(await file.text()); } catch { throw new Error("That file isn't a Sala Reader backup."); }
-  if (backup?.app === 'salareader' && backup.encrypted) {
-    const pass = await askPass({ title: 'Encrypted backup', hint: 'Type the passphrase you chose for your automatic backups.' });
-    if (!pass) return false;
-    backup = await decryptBackup(backup, pass);
-  }
-  const d = backup?.data;
-  const bad = backup?.app !== 'salareader' || !isObj(d)
-    || ('subs' in d && !Array.isArray(d.subs)) || ['read', 'starred', 'collapsed', 'settings', 'ownItems', 'highlights', 'taste', 'stats', 'badges'].some((k) => k in d && !isObj(d[k]))
-    || ['topics', 'days', 'investigations', 'mutes', 'log'].some((k) => k in d && !Array.isArray(d[k]))
-    || (d.subs || []).some((s) => !isObj(s) || typeof s.url !== 'string' || typeof s.id !== 'string');
-  if (bad) throw new Error("That file isn't a Sala Reader backup, or it's damaged.");
-  const n = d.subs?.length ?? 0;
-  if (!confirm(`Replace everything on this device with the backup from ${fullTime(backup.exported)} (${n} subscription${n === 1 ? '' : 's'})?`)) return false;
-  const keepKeys = S.settings.keys;
-  const keepRelayToken = S.settings.relayToken;
-  stopRefresh = true; // a feed refresh still running must not write old data back
-  for (const k of store.keys()) if (BACKUP_KEYS.includes(k) || isPerFeedKey(k)) store.del(k);
-  await clearBodies(); // articles' full text is fetched again; the backup holds titles and summaries
-  for (const k of BACKUP_KEYS) if (k in d) store.set(k, d[k]);
-  for (const [id, items] of Object.entries(d.ownItems || {})) if (Array.isArray(items)) store.set('own:' + id, items);
-  // A backup without keys keeps the keys already on this device.
-  if (!backup.includesKeys) store.set('settings', { ...store.get('settings', {}), keys: keepKeys, relayToken: keepRelayToken });
-  frozen = true; // nothing else is written until the page reloads
-  await flush();
-  return true;
-}
-
-async function eraseEverything() {
-  stopRefresh = true;
-  try { indexedDB.deleteDatabase('salareader-folder'); } catch { /* none */ }
-  for (const k of store.keys()) store.del(k);
-  await clearBodies();
-  frozen = true;
-  await flush();
-  try { for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k?.startsWith('sr.') || k?.startsWith('srl.')) localStorage.removeItem(k); } } catch { /* blocked */ }
-}
-
-async function importOPML(file) {
-  const doc = new DOMParser().parseFromString(await file.text(), 'text/xml');
-  const found = [];
-  for (const o of doc.querySelectorAll('outline[xmlUrl]')) {
-    const parent = o.parentElement?.closest('outline:not([xmlUrl])');
-    found.push({ url: o.getAttribute('xmlUrl'), site: safeUrl(o.getAttribute('htmlUrl') || ''), title: o.getAttribute('title') || o.getAttribute('text') || host(o.getAttribute('xmlUrl')), folder: parent?.getAttribute('title') || parent?.getAttribute('text') || '' });
-  }
-  // One entry per address with all its folders (Feedly lists a feed once per folder it's in).
-  const byUrl = new Map();
-  for (const f of found) {
-    if (!safeUrl(f.url)) continue;
-    const g = byUrl.get(f.url);
-    if (g) { if (!g.folders.includes(f.folder)) g.folders.push(f.folder); } else byUrl.set(f.url, { ...f, folders: [f.folder] });
-  }
-  const catalog = catalogByUrl();
-  S.subs ??= [];
-  const fresh = [];
-  let foldersAdded = 0;
-  for (const f of byUrl.values()) {
-    const existing = S.subs.find((s) => s.url === f.url);
-    // A feed you already have joins any folders it's in in the file.
-    if (existing) {
-      if (addFolders(existing, f.folders)) foldersAdded++;
-      if (!existing.site && f.site) {
-        existing.site = f.site;
-        // With its website known, a broken feed can be looked for there: try now.
-        if (existing.error) { delete existing.lastTry; delete existing.probedAt; }
-      }
-      continue;
-    }
-    const c = catalog.get(f.url);
-    const [folder, ...more] = f.folders;
-    const sub = c ? { id: c.id, url: c.url, title: c.title, folder } : { id: 'L' + hash(f.url), url: f.url, title: f.title, titleSet: true, folder, own: true, site: f.site || '' };
-    if (more.length) sub.folders = more.filter(Boolean);
-    S.subs.push(sub);
-    fresh.push(f);
-  }
-  saveSubs();
-  if (foldersAdded) toast(`${foldersAdded} feed${foldersAdded === 1 ? '' : 's'} you already had joined more folders.`, 4000);
-  const mins = Math.ceil(fresh.filter((f) => !catalog.has(f.url)).length / 55);
-  const already = byUrl.size - fresh.length;
-  toast(`Imported ${fresh.length} feed${fresh.length === 1 ? '' : 's'}${already ? ` (${already} you already had)` : ''}. Fetching them${mins > 1 ? `, about ${mins} minutes` : ''}; articles appear as they arrive.`, 6000);
-  rebuild(); render();
-  await refreshOwnFeeds({ wait: true });
-  rebuild(); render();
-  const blocked = S.feeds.filter((f) => f.own && f.error).length;
-  if (blocked && !relayUrl()) toast(`${blocked} feed${blocked === 1 ? '' : 's'} need a relay to be read. See ⚙ Settings → Your feeds.`, 6000);
-}
-
 // ---------- sidebar on phones ----------
 
-function openSidebar() { document.body.classList.add('nav-open'); $('#scrim').hidden = false; }
-function closeSidebar() { document.body.classList.remove('nav-open'); $('#scrim').hidden = true; }
+export function openSidebar() { document.body.classList.add('nav-open'); $('#scrim').hidden = false; }
+export function closeSidebar() { document.body.classList.remove('nav-open'); $('#scrim').hidden = true; }
 
 // ---------- events ----------
 
@@ -4055,6 +3051,20 @@ function wire() {
       // On a phone the panel covers the list: tuck it away, with a button to come back.
       if (S.invOpen && opener.closest('#invPanel') && matchMedia('(max-width: 860px)').matches) minimizeInvestigation();
       openItemAnywhere(opener.dataset.open);
+      return;
+    }
+    const wPick = e.target.closest('[data-welcome]');
+    if (wPick) {
+      S.welcomePick ??= new Set();
+      const c = wPick.dataset.welcome;
+      if (S.welcomePick.has(c)) S.welcomePick.delete(c); else S.welcomePick.add(c);
+      const box = wPick.closest('.welcome');
+      wPick.classList.toggle('on', S.welcomePick.has(c));
+      wPick.setAttribute('aria-pressed', S.welcomePick.has(c));
+      const add = box.querySelector('[data-act="welcomeadd"]');
+      const n = S.welcomePick.size;
+      add.disabled = !n;
+      add.textContent = n ? `Add feeds for ${n} interest${n === 1 ? '' : 's'}` : 'Pick an interest';
       return;
     }
     if (e.target.closest('#invFab')) { const id = $('#invFab').dataset.inv; $('#invFab').hidden = true; openInvestigation(id); return; }
@@ -4165,6 +3175,8 @@ function wire() {
         case 'switchai': openSettings(); return;
         case 'backup': openSettings(); $('#exportBackup').scrollIntoView({ block: 'center' }); $('#exportBackup').focus(); return;
         case 'dismissnote': store.set('deviceNoteDismissed', true); render(); return;
+        case 'welcomeadd': welcomeAdd(); return;
+        case 'welcomeskip': store.set('welcomed', true); render(); return;
         case 'newtopic': openTopic(); return;
         case 'more': renderList(false); return;
         case 'savetopic': openTopic(S.view.q); return;
@@ -4495,44 +3507,7 @@ function wire() {
   });
 }
 
-/** Highlights, notes, mutes and swipe rounds. */
-function wireExtras() {
-  // Select text in an article: 🖍 Highlight or 📝 Note.
-  let selTimer = 0;
-  document.addEventListener('selectionchange', () => { clearTimeout(selTimer); selTimer = setTimeout(updateHlBar, 120); });
-  addEventListener('scroll', () => { if (!$('#hlBar').hidden) updateHlBar(); }, { passive: true, capture: true });
-  $('#hlBar').addEventListener('mousedown', (e) => e.preventDefault()); // keep the selection
-  $('#hlBar').addEventListener('click', (e) => { const b = e.target.closest('[data-hl]'); if (b) saveHighlight(b.dataset.hl === 'note'); });
-  $('#noteForm').addEventListener('submit', (e) => {
-    if (e.submitter?.value !== 'save') return;
-    const done = noteDone;
-    noteDone = null;
-    done?.($('#noteText').value);
-  });
-  $('#noteDialog').addEventListener('close', () => { noteDone = null; });
-  // Muted subjects.
-  $('#muteForm').addEventListener('submit', (e) => {
-    if (e.submitter?.value === 'add' || !e.submitter) { e.preventDefault(); addMute($('#muteInput').value); }
-  });
-  $('#muteList').addEventListener('click', (e) => { const b = e.target.closest('[data-unmute]'); if (b) unmute(b.dataset.unmute); });
-  // Swipe rounds: buttons and keys.
-  const d = $('#triageDialog');
-  d.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-tri]');
-    if (!b) return;
-    if (b.dataset.tri === 'again') openTriage();
-    else if (b.dataset.tri === 'readkept') { d.close(); go('#/kept'); }
-    else triAct(b.dataset.tri);
-  });
-  d.addEventListener('keydown', (e) => {
-    if (!tri || tri.i >= tri.pool.length || e.ctrlKey || e.metaKey || e.altKey) return;
-    const k = { ArrowLeft: 'skip', h: 'skip', ArrowRight: 'keep', l: 'keep', ArrowUp: 'open', s: 'star' }[e.key];
-    if (k) { e.preventDefault(); triAct(k); }
-  });
-  d.addEventListener('close', () => { clearInterval(triTimer); renderSidebar(); if (S.view.type === 'home') refreshHome(); else if (S.view.type !== 'feed') renderHeaderCounts(); });
-}
-
-function setMode(mode) {
+export function setMode(mode) {
   // The layout (list, expanded, reading pane) applies everywhere.
   S.settings.mode = S.settings.defaultMode = mode;
   for (const p of Object.values(S.settings.viewPrefs || {})) delete p.mode;
@@ -4540,7 +3515,7 @@ function setMode(mode) {
   if (S.view.type !== 'home') render();
 }
 
-function openAdd() {
+export function openAdd() {
   $('#addUrl').value = '';
   $('#addFolder').value = S.view.type === 'folder' ? S.view.id : '';
   $('#addStatus').textContent = '';
@@ -4590,7 +3565,7 @@ function renderDiscover() {
   $('#discoverList').innerHTML = avail.map((c) => `<li>${avatar(c)}<span class="name">${esc(c.title)}<span class="muted"> · ${esc(c.folder || host(c.site || c.url))}</span></span><button type="button" class="ghost" data-sub="${esc(c.id)}">＋ Add</button></li>`).join('');
 }
 
-function openTopic(prefill = '') {
+export function openTopic(prefill = '') {
   $('#topicQuery').value = prefill;
   $('#topicStatus').textContent = '';
   const ideas = ['AI agents', 'space exploration', 'electric cars', 'open source', 'climate tech', 'video games', 'privacy and security', 'startups and funding'];
@@ -4607,7 +3582,7 @@ let refreshing = false;
  * only the ones that are due; failing feeds keep their retry schedule), then
  * says how many new articles came in.
  */
-async function refresh() {
+export async function refresh() {
   if (refreshing) return;
   refreshing = true;
   const btn = $('#refreshBtn');
@@ -4633,928 +3608,9 @@ async function refresh() {
   else toast(S.index.updated !== before ? 'Fresh articles loaded' : `Up to date (feeds updated ${agoText(S.index.updated)})`);
 }
 
-
-// ---------- reading time and paywalls ----------
-
-const readMinutes = (words) => Math.max(1, Math.round(words / 230));
-/** Once an article is shown: its reading time from the text actually there. */
-function showReadTime(article, box) {
-  const words = wordCount(box.innerHTML);
-  const el = article.querySelector('.meta .rtime');
-  if (el && words > 120) el.textContent = ` · ${readMinutes(words)} min read`;
-}
-
-// Sites that keep most articles for subscribers. Sites where 📄 Full article keeps
-// finding no text are added on this device as you go.
-const PAYWALLED = ['nytimes.com', 'wsj.com', 'ft.com', 'economist.com', 'bloomberg.com', 'washingtonpost.com', 'theathletic.com', 'telegraph.co.uk', 'thetimes.co.uk', 'thetimes.com', 'newyorker.com', 'theatlantic.com', 'barrons.com', 'businessinsider.com', 'haaretz.com', 'nikkei.com', 'foreignaffairs.com', 'foreignpolicy.com', 'hbr.org', 'spectator.co.uk', 'newscientist.com', 'technologyreview.com', 'latimes.com', 'bostonglobe.com', 'wired.com', 'theinformation.com', 'seekingalpha.com', 'thelocal.com', 'lemonde.fr', 'lesechos.fr', 'faz.net', 'handelsblatt.com', 'nzz.ch', 'scmp.com', 'theaustralian.com.au', 'afr.com', 'globeandmail.com', 'stratfor.com', 'politico.eu'];
-function paywalled(it) {
-  const h = host(it.l || '');
-  if (!h) return false;
-  return PAYWALLED.some((d) => h === d || h.endsWith('.' + d)) || (S.paywalls?.[h] || 0) >= 2;
-}
-function notePaywall(url) {
-  const h = host(url);
-  if (!h) return;
-  S.paywalls = store.get('paywalls', {});
-  S.paywalls[h] = (S.paywalls[h] || 0) + 1;
-  store.set('paywalls', S.paywalls);
-}
-
-// ---------- 🌐 translate ----------
-
-/** The language to translate into: the one chosen in Settings, else this browser's, else English. */
-function translateTo() {
-  const pick = S.settings.translateTo;
-  if (pick && LANGS[pick]) return pick;
-  const nav = (navigator.language || 'en').slice(0, 2).toLowerCase();
-  return LANGS[nav] ? nav : 'en';
-}
-/** An article's language when it differs from the one you read in ('' otherwise). */
-function foreignLang(it) {
-  const lang = detectLang(`${it.t} ${it.s || ''}`, S.feedById.get(it.f)?.lang || '');
-  return lang && lang !== translateTo() ? lang : '';
-}
-
-const originals = new WeakMap();
-/** The blocks of text in an article (paragraphs, headings, list items…), innermost only. */
-function textBlocks(box) {
-  const sel = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd, td, th, pre';
-  return [...box.querySelectorAll(sel)].filter((el) => !el.querySelector(sel) && el.textContent.trim());
-}
-
-/** Translates an article in place (title and text); pressing again shows the original. */
-async function translateArticle(article, btn) {
-  const it = S.byId.get(article.dataset.id) || S.starred[article.dataset.id];
-  const box = article.querySelector('[data-content]');
-  const title = article.querySelector('.body h2 a');
-  if (!it || !box) return;
-  if (originals.has(box)) {
-    const o = originals.get(box);
-    box.innerHTML = o.html; if (title) title.innerHTML = o.title;
-    originals.delete(box);
-    applyHighlights(box, it.id);
-    btn.textContent = '🌐 Translate';
-    return;
-  }
-  const from = foreignLang(it) || detectLang(box.textContent.slice(0, 2000)) || '';
-  const to = translateTo();
-  if (!box.querySelector('p, li, h2, h3, blockquote')) box.innerHTML = box.innerHTML.trim() ? `<p>${box.innerHTML}</p>` : '';
-  const blocks = textBlocks(box);
-  const texts = [it.t, ...blocks.map((b) => b.textContent.replace(/\s+/g, ' ').trim())];
-  btn.disabled = true;
-  btn.textContent = '🌐 Translating…';
-  try {
-    const out = await translateTexts(texts, from, to, (msg) => { btn.textContent = msg; });
-    if (!out) return;
-    originals.set(box, { html: box.innerHTML, title: title?.innerHTML || '' });
-    if (title) title.innerHTML = `${esc(out[0] || it.t)} <span class="ext">↗</span>`;
-    blocks.forEach((b, k) => { b.textContent = out[k + 1] || b.textContent; b.dir = 'auto'; });
-    box.insertAdjacentHTML('afterbegin', `<p class="translated-note">🌐 Translated from ${esc(LANGS[from] || 'the original')} into ${esc(LANGS[to] || to)}${S.translatedBy ? ` by ${esc(S.translatedBy)}` : ''}.</p>`);
-    btn.textContent = '🌐 Original';
-  } catch (e) {
-    toast(e.message || "Couldn't translate this article.", 5000);
-    btn.textContent = '🌐 Translate';
-  } finally { btn.disabled = false; }
-}
-
-/**
- * Translates a list of texts. On the device when the browser can (Chrome and Edge's
- * built-in translator); otherwise with your AI assistant (only because you pressed Translate).
- */
-async function translateTexts(texts, from, to, progress) {
-  if (from && 'Translator' in self) {
-    try {
-      const availability = await self.Translator.availability({ sourceLanguage: from, targetLanguage: to });
-      if (availability !== 'unavailable') {
-        // The language pack may need downloading first; if it doesn't get going, use the assistant.
-        let fail;
-        const guard = new Promise((_, reject) => { fail = reject; });
-        let timer = setTimeout(() => fail(new Error('stalled')), 15000);
-        const bump = () => { clearTimeout(timer); timer = setTimeout(() => fail(new Error('stalled')), 15000); };
-        const tr = await Promise.race([
-          self.Translator.create({
-            sourceLanguage: from, targetLanguage: to,
-            monitor(m) { m.addEventListener('downloadprogress', (e) => { bump(); progress(`🌐 Getting the ${LANGS[from] || from} translator… ${Math.round(e.loaded * 100)}%`); }); },
-          }),
-          guard,
-        ]).finally(() => clearTimeout(timer));
-        const out = [];
-        for (const t of texts) out.push(t.length > 1 ? await tr.translate(t) : t);
-        tr.destroy?.();
-        S.translatedBy = 'this browser, on this device';
-        return out;
-      }
-    } catch { /* fall back to the assistant */ }
-  }
-  if (needKey()) return null;
-  const { p, key, model } = ai();
-  // Numbered blocks, so the answer maps back onto the article. Long articles: the first ~16,000 characters.
-  let budget = 16000;
-  const keep = [];
-  for (const t of texts) { if (budget <= 0) break; keep.push(t); budget -= t.length; }
-  const res = await askAI({
-    providerId: p.id, apiKey: key, model,
-    system: `You translate news articles into ${LANGS[to] || to}. Translate each numbered block faithfully and naturally. Reply with the same [[n]] markers, one block after each, and nothing else.`,
-    prompt: keep.map((t, k) => `[[${k + 1}]] ${t}`).join('\n\n'),
-  });
-  const out = [...texts];
-  for (const m of res.text.matchAll(/\[\[(\d+)\]\]\s*([\s\S]*?)(?=\s*\[\[\d+\]\]|\s*$)/g)) { const k = +m[1] - 1; if (k >= 0 && k < out.length && m[2].trim()) out[k] = m[2].trim(); }
-  S.translatedBy = p.name;
-  if (keep.length < texts.length) toast('Only the first part of this long article was translated.', 4000);
-  return out;
-}
-
-// ---------- ☀️ morning brief ----------
-
-const todayKey = () => fmtTime(Date.now(), { year: 'numeric', month: '2-digit', day: '2-digit' });
-/** What the brief is about: the night's developing stories, then your top picks, unread and recent. */
-function morningPool() {
-  // Overnight first; on a quiet night, the last two days; failing that, your latest unread.
-  for (const hours of [18, 48, 24 * 30]) {
-    const since = Date.now() - hours * 3600e3;
-    const pool = [];
-    const seen = new Set();
-    const add = (it) => { if (it && !seen.has(it.id) && !isRead(it.id)) { seen.add(it.id); pool.push(it); } };
-    for (const st of (stories() || []).filter((x) => x.last > since).slice(0, 6)) add(st.lead);
-    for (const it of (forYou() || []).filter((x) => x.d > since).slice(0, 10)) add(it);
-    for (const it of S.uniq) { if (it.d < since || pool.length >= 16) break; add(it); }
-    if (pool.length >= 6 || hours > 48) return pool;
-  }
-  return [];
-}
-
-function morningHTML() {
-  const saved = store.get('morningBrief', null);
-  const day = todayKey();
-  if (store.get('morningClosed', '') === day) return '';
-  const hasKey = !!ai().key;
-  const morning = hourIn() < 12;
-  const head = `<h2 class="home-h">${morning ? '☀️ Your morning brief' : '📰 Your brief for today'}</h2>`;
-  const auto = `<label class="check inline-check"><input type="checkbox" data-act="automorning"${S.settings.autoBrief ? ' checked' : ''}> Every morning, automatically</label>`;
-  const close = '<button type="button" class="icon-btn brief-close" data-act="closemorning" aria-label="Hide today\'s brief" title="Hide for today">✕</button>';
-  if (saved?.day === day && saved.text) {
-    return `<div class="morning">${close}${head}<div class="morning-body">${formatAI(saved.text, saved.ids.map((id) => S.byId.get(id)))}<p class="via">✨ ${esc(saved.by || '')} · written ${esc(fmtTime(saved.at, { hour: '2-digit', minute: '2-digit' }))} · <button class="linkish" data-act="morningbrief">↻ Update</button> · ${auto}</p></div></div>`;
-  }
-  if (!hasKey) return '';
-  return `<div class="morning">${close}${head}<div class="morning-body"><p>What happened overnight in your feeds, and the stories picked for you, in a few lines.</p><p><button data-act="morningbrief" class="ai">✨ Write my brief</button> ${auto}</p></div></div>`;
-}
-
-/** Writes today's brief (on request, or once a day when Every morning is on). */
-async function morningBrief(asked) {
-  if (S.morningBusy) return;
-  const day = todayKey();
-  if (!asked) {
-    // Automatic: once a day, with a key, when you open Home.
-    if (!S.settings.autoBrief || !ai().key || store.get('morningBrief', null)?.day === day || store.get('morningClosed', '') === day || S.morningTried === day) return;
-    S.morningTried = day;
-  } else if (needKey()) return;
-  const pool = morningPool();
-  const box = document.querySelector('.morning .morning-body');
-  if (!box) return;
-  if (!pool.length) { box.innerHTML = '<p>Nothing new overnight. ☕</p>'; return; }
-  S.morningBusy = true;
-  const listing = pool.map((it, k) => `[${k + 1}] ${it.t} (${S.feedById.get(it.f)?.title || ''}, ${ago(it.d)} ago): ${(it.s || '').slice(0, 220)}`).join('\n');
-  const tz = timeZone() || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  try {
-    const res = await streamAI(box, {
-      pool,
-      working: 'Reading what came in overnight…',
-      system: 'You write a short morning brief for someone opening their news reader. Start with one sentence on the overall picture. Then "Overnight:" with 2-4 bullets ("- ") on the biggest developing stories, then "For you:" with 2-3 bullets on the picks worth their time and why. Cite stories by number in square brackets like [3]. Plain text, under 220 words.',
-      prompt: `It's ${fmtTime(Date.now(), { weekday: 'long', hour: '2-digit', minute: '2-digit' })} (${tz}).\nStories (the first ones are developing across several sources):\n${listing}`,
-    });
-    if (res?.text) store.set('morningBrief', { day, at: Date.now(), text: res.text, ids: pool.map((it) => it.id), by: `${res.provider} · ${res.model}` });
-  } finally {
-    S.morningBusy = false;
-  }
-}
-
-// ---------- desktop: reading pane ----------
-
-/** Below this window width the reading pane falls back to the list view. */
-const PANE_MIN_WIDTH = 1000;
-const paneOn = () => S.settings.mode === 'pane' && innerWidth >= PANE_MIN_WIDTH && S.view.type !== 'home' && S.view.type !== 'health' && !(S.view.type === 'folder' && S.view.id === RETIRED);
-/** Articles open inside the list (list view, or the pane on a narrow window). */
-const listMode = () => S.settings.mode === 'list' || (S.settings.mode === 'pane' && !paneOn());
-
-function readerEmpty() {
-  const r = $('#reader');
-  if (!r) return;
-  delete r.dataset.id;
-  r.innerHTML = `<div class="reader-empty"><p class="big" aria-hidden="true">📖</p><p>Pick an article, or press <kbd>j</kbd>.</p><p class="hint"><kbd>Space</kbd> pages through it, then on to the next.</p></div>`;
-}
-
-function showInReader(id) {
-  const r = $('#reader');
-  const it = S.byId.get(id) || S.starred[id];
-  if (!r || !it || r.dataset.id === id) return;
-  r.dataset.id = id;
-  // Same markup as an open article in the list, so every button works the same.
-  r.innerHTML = `<article class="entry open pane-article" data-id="${esc(id)}"><div class="body">${bodyHTML(it)}</div></article>`;
-  r.scrollTop = 0;
-  fillContent(r.firstElementChild);
-}
-
-function toggleNav() {
-  if (innerWidth < 860 || (document.body.classList.contains('inv-open') && innerWidth <= 1360)) {
-    if (document.body.classList.contains('nav-open')) closeSidebar(); else openSidebar();
-  } else document.body.classList.toggle('nav-hidden');
-}
-
-function digDeeper(it) {
-  if (it) startInvestigation({ query: it.t.replace(/\s+[-–|]\s+[^-–|]{2,40}$/, '').slice(0, 120), name: it.t.slice(0, 80), articleId: it.id });
-}
-
-const copyText = (text, msg) => navigator.clipboard?.writeText(text).then(() => toast(msg)).catch(() => toast("Couldn't copy"));
-
-// ---------- desktop: fresher feeds ----------
-
-/** How much you read each feed lately (reads in the last 2 weeks, and stars): the refresh order. */
-function feedPriority() {
-  const score = new Map();
-  const since = Date.now() - 14 * 864e5;
-  for (const [id, t] of Object.entries(S.read)) {
-    if (t < since) continue;
-    const f = S.byId.get(id)?.f;
-    if (f) score.set(f, (score.get(f) || 0) + 1);
-  }
-  for (const it of Object.values(S.starred)) if (it?.f) score.set(it.f, (score.get(it.f) || 0) + 3);
-  return score;
-}
-
-const PREFETCH_CACHE = 'salareader-prefetch';
-const PREFETCH_MAX_AGE = 12 * 3600e3;
-
-/**
- * For the installed app's background refresh: the feeds to fetch (most read first)
- * and how. Kept in this browser's cache storage, which only this site can read.
- */
-async function savePrefetchPlan() {
-  if (!('caches' in window) || !navigator.serviceWorker?.controller) return;
-  const score = feedPriority();
-  const feeds = (S.subs || []).filter((s) => s.own && !s.retired && (!s.error || s.relayIssue) && !googleNewsQuery(s.url) && !bingNewsQuery(s.url))
-    .sort((a, b) => (score.get(b.id) || 0) - (score.get(a.id) || 0)).slice(0, 300)
-    .map((s) => ({ url: s.fetchUrl || fetchAddress(s.url), direct: s.direct === true }));
-  const own = S.settings.relayMode === 'own';
-  const plan = { relay: relayUrl(), token: own ? S.settings.relayToken || '' : '', feeds, saved: Date.now() };
-  try { await (await caches.open(PREFETCH_CACHE)).put('/__prefetch-plan', new Response(JSON.stringify(plan), { headers: { 'Content-Type': 'application/json' } })); } catch { /* no cache storage */ }
-}
-
-/** A copy of this feed fetched in the background since it was last updated, if any (used once). */
-async function takePrefetched(url, feed) {
-  if (!('caches' in window)) return '';
-  try {
-    const cache = await caches.open(PREFETCH_CACHE);
-    const key = '/__prefetch/' + encodeURIComponent(url);
-    const res = await cache.match(key);
-    if (!res) return '';
-    await cache.delete(key);
-    const at = +res.headers.get('X-Fetched-At') || 0;
-    if (Date.now() - at > PREFETCH_MAX_AGE || at <= (liveSub(feed.url)?.ok || 0)) return '';
-    return await res.text();
-  } catch { return ''; }
-}
-
-/** Installed app (Chrome, Edge): ask to refresh feeds in the background now and then. */
-async function registerBackgroundRefresh() {
-  try {
-    const reg = await navigator.serviceWorker?.ready;
-    if (!reg?.periodicSync) return;
-    const perm = await navigator.permissions.query({ name: 'periodic-background-sync' });
-    if (perm.state !== 'granted') return;
-    await reg.periodicSync.register('feeds', { minInterval: 3 * 3600e3 });
-    S.backgroundRefresh = true;
-  } catch { /* not supported here */ }
-}
-
-// ---------- desktop: text size and font ----------
-
-const READ_SIZES = [13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 26, 28];
-const readBase = () => (S.settings.theme === 'classic' ? 14 : 18);
-
-function applyReading() {
-  const r = S.settings.read || {};
-  const st = document.documentElement.style;
-  const set = (k, v) => (v ? st.setProperty(k, v) : st.removeProperty(k));
-  set('--read-size', r.size ? r.size + 'px' : '');
-  set('--read-family', r.font === 'sans' ? 'var(--font)' : r.font === 'serif' ? 'Georgia, "Iowan Old Style", "Times New Roman", serif' : '');
-  set('--read-measure', { narrow: '64ch', wide: '108ch' }[r.width] || '');
-  set('--read-lh', { tight: '1.45', loose: '1.9' }[r.lh] || '');
-  renderAa();
-}
-
-function setReading(k, v) {
-  S.settings.read = { ...S.settings.read, [k]: v };
-  if (v == null) delete S.settings.read[k];
-  saveSettings();
-  applyReading();
-}
-
-function readSize(step) {
-  const base = readBase();
-  const cur = S.settings.read?.size || base;
-  let next = base;
-  if (step) {
-    const i = READ_SIZES.indexOf(cur);
-    const at = i >= 0 ? i : READ_SIZES.findIndex((x) => x > cur) - (step > 0 ? 1 : 0);
-    next = READ_SIZES[Math.max(0, Math.min(READ_SIZES.length - 1, at + step))];
-  }
-  setReading('size', next === base ? null : next);
-  toast(`Text size ${next}${next === base ? ' (normal)' : ''}`, 1000);
-}
-
-function renderAa() {
-  const pop = $('#aaPop');
-  if (!pop) return;
-  const r = S.settings.read || {};
-  $('#aaSize').textContent = r.size || readBase();
-  for (const [attr, val] of [['font', r.font || 'auto'], ['width', r.width || 'medium'], ['lh', r.lh || 'normal']]) {
-    for (const b of pop.querySelectorAll(`[data-aa-${attr}]`)) { const on = b.dataset[`aa${attr[0].toUpperCase()}${attr.slice(1)}`] === val; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); }
-  }
-}
-
-function openAa() {
-  const pop = $('#aaPop');
-  const r = $('#aaBtn').getBoundingClientRect();
-  pop.hidden = false;
-  pop.style.top = r.bottom + 6 + 'px';
-  pop.style.right = Math.max(8, innerWidth - r.right) + 'px';
-  $('#aaBtn').setAttribute('aria-expanded', 'true');
-  renderAa();
-  pop.querySelector('button')?.focus();
-}
-function closeAa() {
-  if ($('#aaPop').hidden) return;
-  $('#aaPop').hidden = true;
-  $('#aaBtn').setAttribute('aria-expanded', 'false');
-  $('#aaBtn').focus();
-}
-
-// ---------- desktop: installable app, kept storage, app badge ----------
-
-let installEvent = null;
-const isInstalled = () => matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay)').matches || navigator.standalone === true;
-
-function showInstall() {
-  const can = !!installEvent && !isInstalled();
-  $('#installBtn').hidden = !can;
-  $('#installApp').hidden = !can;
-}
-
-async function installApp() {
-  if (!installEvent) return;
-  installEvent.prompt();
-  await installEvent.userChoice.catch(() => {});
-  installEvent = null;
-  showInstall();
-}
-
-/** Asks the browser never to clear this site's data to free space (Safari: nor after 7 days away). */
-async function keepStorage(ask) {
-  if (!navigator.storage?.persist) return null;
-  if (await navigator.storage.persisted()) return true;
-  // Firefox asks the person, so only when they press the button; the others decide quietly.
-  if (!ask && /firefox/i.test(navigator.userAgent)) return false;
-  return navigator.storage.persist().catch(() => false);
-}
-
-async function renderAppInfo() {
-  const el = $('#appInfo');
-  const kept = navigator.storage?.persisted ? await navigator.storage.persisted().catch(() => false) : null;
-  const est = navigator.storage?.estimate ? await navigator.storage.estimate().catch(() => null) : null;
-  const mb = est?.usage ? ` It uses about ${Math.max(1, Math.round(est.usage / 1048576))} MB.` : '';
-  const safari = /^((?!chrome|android|crios|fxios).)*safari/i.test(navigator.userAgent);
-  const app = isInstalled() ? 'Running as an installed app, in its own window.'
-    : installEvent ? 'Install it to get its own window and a Dock or taskbar icon with your unread count. It opens offline too.'
-    : safari ? 'To install it in Safari on a Mac: <b>File → Add to Dock</b>. Installed, Safari keeps your data even if you are away for a while.'
-    : 'Chrome and Edge can install it as an app with its own window (look for the install icon in the address bar).';
-  const store = kept === true ? '✓ Your data is kept permanently: the browser won\'t clear it to free space.'
-    : kept === false ? 'The browser may clear your data if the disk runs low. Press <b>Keep my data permanently</b>, and keep a backup.'
-    : '';
-  el.innerHTML = `${app} ${store}${mb}`;
-  $('#persistBtn').hidden = kept !== false;
-}
-
-function initDesktop() {
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
-  addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvent = e; showInstall(); });
-  addEventListener('appinstalled', () => { installEvent = null; showInstall(); toast('Installed: Sala Reader now has its own window', 4000); });
-  keepStorage(false);
-  showInstall();
-  registerBackgroundRefresh();
-  $('#installBtn').addEventListener('click', installApp);
-  $('#installApp').addEventListener('click', installApp);
-  $('#persistBtn').addEventListener('click', async () => {
-    const ok = await keepStorage(true);
-    toast(ok ? '✓ Your data will be kept' : "The browser said no. Installing the app, or bookmarking the page, usually changes that.", 5000);
-    renderAppInfo();
-  });
-
-  // Text size and font
-  $('#aaBtn').addEventListener('click', () => ($('#aaPop').hidden ? openAa() : closeAa()));
-  $('#aaPop').addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    if (b.dataset.aa === 'bigger') readSize(1);
-    else if (b.dataset.aa === 'smaller') readSize(-1);
-    else if (b.dataset.aa === 'reset') readSize(0);
-    else if (b.dataset.aaFont) setReading('font', b.dataset.aaFont === 'auto' ? null : b.dataset.aaFont);
-    else if (b.dataset.aaWidth) setReading('width', b.dataset.aaWidth === 'medium' ? null : b.dataset.aaWidth);
-    else if (b.dataset.aaLh) setReading('lh', b.dataset.aaLh === 'normal' ? null : b.dataset.aaLh);
-  });
-  document.addEventListener('pointerdown', (e) => {
-    if (!$('#aaPop').hidden && !e.target.closest('#aaPop, #aaBtn')) { $('#aaPop').hidden = true; $('#aaBtn').setAttribute('aria-expanded', 'false'); }
-    if (!$('#ctxMenu').hidden && !e.target.closest('#ctxMenu')) hideMenu(false);
-  });
-
-  // Right-click menus
-  document.addEventListener('contextmenu', onContextMenu);
-  $('#ctxMenu').addEventListener('click', (e) => {
-    const b = e.target.closest('.ctx-item');
-    if (!b) return;
-    const item = $('#ctxMenu')._items?.[+b.dataset.i];
-    hideMenu(true);
-    item?.run();
-  });
-  $('#ctxMenu').addEventListener('keydown', (e) => {
-    const items = [...$('#ctxMenu').querySelectorAll('.ctx-item')];
-    const i = items.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown') items[(i + 1) % items.length].focus();
-    else if (e.key === 'ArrowUp') items[(i - 1 + items.length) % items.length].focus();
-    else if (e.key === 'Home') items[0].focus();
-    else if (e.key === 'End') items[items.length - 1].focus();
-    else if (e.key === 'Escape' || e.key === 'Tab') hideMenu(true);
-    else return;
-    e.preventDefault();
-    e.stopPropagation();
-  });
-  addEventListener('scroll', () => hideMenu(false), true);
-  addEventListener('blur', () => hideMenu(false));
-
-  // Command palette
-  $('#cmdkInput').addEventListener('input', () => { cmdSel = 0; renderCmd(); });
-  $('#cmdkInput').addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      cmdSel = (cmdSel + (e.key === 'ArrowDown' ? 1 : -1) + cmdShown.length) % Math.max(1, cmdShown.length);
-      markCmd();
-    } else if (e.key === 'Enter') { e.preventDefault(); runCmd(cmdShown[cmdSel]); }
-  });
-  $('#cmdkList').addEventListener('click', (e) => { const li = e.target.closest('[data-i]'); if (li) runCmd(cmdShown[+li.dataset.i]); });
-  $('#cmdk').addEventListener('click', (e) => { if (e.target === $('#cmdk')) $('#cmdk').close(); });
-
-  // Automatic backup
-  $('#abChoose').addEventListener('click', abChoose);
-  $('#abNow').addEventListener('click', () => abWrite(true));
-  $('#abStop').addEventListener('click', () => {
-    if (!confirm('Stop the automatic backups? The files already in the folder stay.')) return;
-    abStop().then(() => { renderABSettings(); renderSidebar(); });
-  });
-  $('#abEncrypt').addEventListener('change', async (e) => {
-    if (e.target.checked) {
-      const pass = await askPass({ title: 'Encrypt your backups', hint: "Choose a passphrase. You'll need it to restore a backup, and it can't be recovered if you forget it.", twice: true });
-      if (!pass) { e.target.checked = false; return; }
-      saveAB({ encrypt: true, pass });
-    } else saveAB({ encrypt: false, pass: '' });
-    if (abState()?.name) abWrite(true); else renderABSettings();
-  });
-  abCheck();
-  setInterval(() => abWrite(false), 36e5);
-  setTimeout(() => abWrite(false), 20000);
-}
-
-// ---------- desktop: right-click menus ----------
-
-let ctxReturn = null;
-
-function showMenu(x, y, items) {
-  const m = $('#ctxMenu');
-  ctxReturn = document.activeElement;
-  m._items = items;
-  m.innerHTML = items.map((it, i) => (it === '-'
-    ? '<div class="ctx-sep" role="separator"></div>'
-    : `<button type="button" role="menuitem" tabindex="-1" class="ctx-item${it.danger ? ' danger' : ''}" data-i="${i}"><span>${esc(it.label)}</span>${it.key ? `<kbd>${esc(it.key)}</kbd>` : ''}</button>`)).join('');
-  m.hidden = false;
-  const r = m.getBoundingClientRect();
-  m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + 'px';
-  m.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 4)) + 'px';
-  m.querySelector('.ctx-item')?.focus({ preventScroll: true });
-}
-
-function hideMenu(restore) {
-  const m = $('#ctxMenu');
-  if (!m || m.hidden) return;
-  m.hidden = true;
-  m.innerHTML = '';
-  if (restore) ctxReturn?.focus?.({ preventScroll: true });
-}
-
-function onContextMenu(e) {
-  const t = e.target instanceof Element ? e.target : null;
-  // Text, links inside articles, fields and selections keep the browser's own menu.
-  if (!t || t.closest('input, textarea, select, [contenteditable], .content, .ai-out, .related, #invPanel, dialog, #ctxMenu') || String(getSelection()).trim()) return;
-  const items = menuFor(t);
-  if (!items?.length) return;
-  e.preventDefault();
-  let { clientX: x, clientY: y } = e;
-  if (!x && !y) { const r = (t.closest('.row, .nav-item, h2') || t).getBoundingClientRect(); x = r.left + 24; y = r.bottom; }
-  showMenu(x, y, items);
-}
-
-function menuFor(t) {
-  const art = t.closest('#list article.entry, #reader article.entry');
-  if (art) return articleMenu(art);
-  const feedRow = t.closest('#sidebar a.feed[data-feed]');
-  if (feedRow) return feedMenu(feedRow.dataset.feed);
-  const folderRow = t.closest('#sidebar .folder-row[data-drop]');
-  if (folderRow) return folderMenu(folderRow.dataset.drop);
-  const invRow = t.closest('#sidebar [data-inv]');
-  if (invRow) return invMenu(invRow.dataset.inv);
-  const nav = t.closest('#sidebar a.nav-item[href^="#/"]');
-  if (nav) return navMenu(nav.getAttribute('href'));
-  return null;
-}
-
-function articleMenu(art) {
-  const id = art.dataset.id;
-  const it = S.byId.get(id) || S.starred[id];
-  if (!it) return null;
-  const inList = !!art.closest('#list');
-  const idx = S.list.findIndex((x) => x.id === id);
-  const link = safeUrl(it.l);
-  const f = S.feedById.get(it.f);
-  const items = [];
-  if (inList && !(paneOn() && $('#reader').dataset.id === id)) items.push({ label: art.classList.contains('open') ? 'Close' : 'Open', key: 'o', run: () => (art.classList.contains('open') ? closeEntry(art) : toggleEntry(art)) });
-  items.push(
-    { label: S.starred[id] ? '★ Unstar' : '☆ Star', key: 's', run: () => toggleStar(id) },
-    { label: isRead(id) ? 'Mark as unread' : 'Mark as read', key: 'm', run: () => { S.view.keep?.add(id); markRead(id, !isRead(id)); } },
-  );
-  if (idx >= 0) {
-    if (idx > 0) items.push('-', { label: `Mark the ${idx} above as read`, run: () => markAllRead(S.list.slice(0, idx)) });
-    if (idx < S.list.length - 1) items.push(idx > 0 ? null : '-', { label: `Mark the ${S.list.length - idx - 1} below as read`, run: () => markAllRead(S.list.slice(idx + 1)) });
-  }
-  if (link) items.push('-', { label: 'Open original in a new tab', key: 'v', run: () => window.open(link, '_blank', 'noopener,noreferrer') }, { label: 'Copy link', run: () => copyText(link, 'Link copied') });
-  items.push('-', { label: '👍 More like this in For you', run: () => { teach(it, 2); toast('🎯 For you will show more like this'); } },
-    { label: '👎 Less like this', run: () => { teach(it, -2); S.view.keep?.add(id); markRead(id); toast('🎯 For you will show less like this'); } },
-    { label: '🔇 Mute stories like this…', run: () => openMute(it.t) });
-  items.push('-', { label: '🕵️ Dig deeper', run: () => digDeeper(it) });
-  if (f && !(S.view.type === 'feed' && S.view.id === f.id)) items.push({ label: `Go to ${f.title}`, run: () => go(`#/feed/${f.id}`) });
-  return items.filter(Boolean);
-}
-
-function feedMenu(id) {
-  const f = S.feedById.get(id);
-  if (!f) return null;
-  const sub = liveSub(f.url);
-  return [
-    { label: 'Open', run: () => go(`#/feed/${id}`) },
-    { label: 'Mark all as read', run: () => markAllRead(S.items.filter((i) => i.f === id)) },
-    ...(f.own && sub ? [{ label: '⟳ Refresh this feed', run: () => { toast(`Refreshing ${f.title}…`, 1500); fetchOwnFeed({ ...sub }).catch((err) => noteFeedError(sub, err)).finally(() => { rebuild(); renderSidebar(); renderHeaderCounts(); toast(sub.error ? sub.error : `✓ ${sub.title} is up to date`, 3000); }); } }] : []),
-    '-',
-    { label: '✎ Edit name and folders…', run: () => openEditFeed(id) },
-    { label: 'Copy feed address', run: () => copyText(f.url, 'Address copied') },
-    { label: '⇪ Share as OPML', run: () => exportFeedOPML(f) },
-    '-',
-    { label: 'Unsubscribe…', danger: true, run: () => { if (!confirm(`Unsubscribe from ${f.title}?`)) return; unsubscribe(id); if (S.view.type === 'feed' && S.view.id === id) go('#/home'); else render(); } },
-  ];
-}
-
-function exportFeedOPML(f) {
-  const x = (v) => esc(v);
-  download(`${(f.title || 'feed').replace(/[^\w-]+/g, '-').slice(0, 40)}.opml`, `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0"><head><title>${x(f.title)}</title></head><body><outline type="rss" text="${x(f.title)}" title="${x(f.title)}" xmlUrl="${x(f.url)}"${f.site ? ` htmlUrl="${x(f.site)}"` : ''}/></body></opml>\n`, 'text/x-opml');
-}
-
-function folderMenu(name) {
-  if (name === RETIRED) return [{ label: 'Open', run: () => go(`#/folder/${RETIRED}`) }];
-  const ids = new Set(S.feeds.filter((f) => feedFolders(f).includes(name)).map((f) => f.id));
-  return [
-    { label: 'Open', run: () => go(`#/folder/${encodeURIComponent(name)}`) },
-    { label: 'Mark all as read', run: () => markAllRead(S.items.filter((i) => ids.has(i.f))) },
-    '-',
-    { label: '✎ Rename…', run: () => openFolderDialog(name, 'rename') },
-    { label: '⇪ Share folder (OPML)', run: () => exportOPML(name) },
-    '-',
-    { label: 'Delete folder…', danger: true, run: () => openFolderDialog(name, 'delete') },
-  ];
-}
-
-function navMenu(href) {
-  const [, type, raw] = href.match(/^#\/(\w+)\/?(.*)$/) || [];
-  const id = decodeURIComponent(raw || '');
-  if (type === 'all') return [{ label: 'Open', run: () => go(href) }, { label: 'Mark everything as read', run: () => { if (confirm('Mark every article as read?')) markAllRead(S.items); } }];
-  if (type === 'starred') return [{ label: 'Open', run: () => go(href) }];
-  if (type === 'smart') return [{ label: 'Open', run: () => go(href) }, { label: 'Mark all as read', run: () => markAllRead(S.smart?.get(id) || []) }];
-  if (type === 'topic') {
-    const t = S.topics.find((x) => x.id === id);
-    if (!t) return null;
-    return [
-      { label: 'Open', run: () => go(href) },
-      { label: 'Mark all as read', run: () => markAllRead(topicMatches(t).items) },
-      { label: '🕵️ Investigate', run: () => startInvestigation({ query: t.query, name: t.name }) },
-      '-',
-      { label: '✎ Rename…', run: () => { const n = prompt('Topic name', t.name); if (n?.trim()) { t.name = n.trim(); store.set('topics', S.topics); render(); } } },
-      { label: 'Delete topic…', danger: true, run: () => { if (!confirm(`Delete the topic “${t.name}”?`)) return; S.topics = S.topics.filter((x) => x.id !== t.id); store.set('topics', S.topics); if (S.view.type === 'topic' && S.view.id === t.id) go('#/home'); else renderSidebar(); } },
-    ];
-  }
-  return null;
-}
-
-function invMenu(id) {
-  const inv = invById(id);
-  if (!inv) return null;
-  return [
-    S.invOpen === id ? { label: 'Close', run: closeInvestigation } : { label: 'Open', run: () => openInvestigation(id) },
-    { label: 'Export notes (Markdown)', run: () => exportInv(inv) },
-    '-',
-    { label: 'Delete…', danger: true, run: () => { if (!confirm(`Delete the investigation “${inv.name}” and its notes?`)) return; S.invs = S.invs.filter((x) => x.id !== id); saveInvs(); if (S.invOpen === id) closeInvestigation(); else renderSidebar(); } },
-  ];
-}
-
-// ---------- desktop: command palette (Ctrl+K / ⌘K) ----------
-
-let cmdShown = [];
-let cmdSel = 0;
-
-function cmdItems(q) {
-  const v = S.view;
-  const out = [];
-  const go_ = (label, hash, icon, kind, hint = '') => out.push({ label, icon, kind, hint, run: () => go(hash) });
-  const act = (label, run, icon, key) => out.push({ label, icon, kind: 'Command', key, run });
-  go_('Home', '#/home', '🏠', 'Go to', 'g h');
-  go_('All items', '#/all', '📚', 'Go to', 'g a');
-  go_('Starred', '#/starred', '⭐', 'Go to', 'g s');
-  act('Refresh', refresh, '⟳', 'r');
-  go_('Feed health', '#/health', '🩺', 'Go to');
-  act('Check all feeds now', () => { go('#/health'); checkAllFeeds(); }, '🩺');
-  act('Subscribe to a feed…', openAdd, '＋');
-  act('New AI topic…', () => openTopic(), '✨');
-  if (v.type !== 'home') {
-    act('Mark all here as read', () => markAllRead(sourceItems()), '✓', 'Shift+A');
-    act('Brief me on this list', brief, '✨');
-  }
-  act('Surprise me', surprise, '🎲', 'x');
-  go_('For you', '#/foryou', '🎯', 'Go to');
-  act('Swipe round: sort your unread fast', openTriage, '⚡', 't');
-  go_('Developing stories', '#/stories', '🧵', 'Go to');
-  go_('Highlights and notes', '#/highlights', '🖍', 'Go to');
-  go_('Your week in reading (recap and achievements)', '#/recap', '📊', 'Go to');
-  act('Muted subjects…', () => openMute(), '🔇');
-  act('Layout: list', () => setMode('list'), '☰', '1');
-  act('Layout: expanded', () => setMode('expanded'), '▤', '2');
-  act('Layout: reading pane', () => setMode('pane'), '◫', '3');
-  if (v.type !== 'home') {
-    act('Sort: newest first', () => { setViewPref('sort', 'newest'); render(); }, '↓');
-    act('Sort: oldest first', () => { setViewPref('sort', 'oldest'); render(); }, '↑');
-    act('Show unread only', () => { setViewPref('unreadOnly', true); render(); }, '●');
-    act('Show all articles', () => { setViewPref('unreadOnly', false); render(); }, '○');
-  }
-  act('Text: bigger', () => readSize(1), 'A', '+');
-  act('Text: smaller', () => readSize(-1), 'A', '−');
-  act('Text: normal size', () => readSize(0), 'A');
-  act('Font: serif', () => setReading('font', 'serif'), 'A');
-  act('Font: sans-serif', () => setReading('font', 'sans'), 'A');
-  act('Text and font settings…', openAa, 'Aa');
-  for (const [id, name] of [['auto', 'match my system'], ['light', 'light'], ['dark', 'dark'], ['paper', 'paper'], ['classic', 'Classic 2008']]) act(`Theme: ${name}`, () => { S.settings.theme = id; saveSettings(); applyTheme(); applyReading(); }, '🎨');
-  act('Show or hide the sidebar', toggleNav, '◧', 'u');
-  act(S.settings.showAllFeeds ? 'Sidebar: hide read and unreadable feeds' : 'Sidebar: show all feeds', () => { S.settings.showAllFeeds = !S.settings.showAllFeeds; saveSettings(); renderSidebar(); }, '☰');
-  act('Settings', openSettings, '⚙');
-  act('Keyboard shortcuts', () => $('#helpDialog').showModal(), '⌨', '?');
-  act('Export backup', () => exportBackup(false), '💾');
-  if (abState()?.name) act('Back up now to your folder', () => abWrite(true), '💾');
-  act('Export subscriptions (OPML)', () => exportOPML(), '⇪');
-  if (installEvent && !isInstalled()) act('Install Sala Reader as an app', installApp, '⤓');
-  PROVIDERS.forEach((p, i) => act(`AI assistant: ${p.name}`, () => switchProvider(p.id), '🤖', `Alt+${i + 1}`));
-  for (const name of allFolderNames()) go_(name, `#/folder/${encodeURIComponent(name)}`, '📁', 'Folder');
-  for (const t of S.topics) go_(t.name, `#/topic/${t.id}`, '✨', 'AI topic');
-  if (S.smart) for (const [id, items] of S.smart) if (items.some((i) => !isRead(i.id))) { const i = smartInfo(id); go_(i.name, `#/smart/${encodeURIComponent(id)}`, i.icon, 'Smart folder'); }
-  for (const inv of S.invs || []) out.push({ label: inv.name, icon: '🕵️', kind: 'Investigation', run: () => openInvestigation(inv.id) });
-  for (const f of S.feeds) out.push({ label: f.title, icon: '📰', kind: 'Feed', hint: feedFolders(f).filter(Boolean).join(', '), run: () => go(`#/feed/${f.id}`) });
-  if (q) {
-    out.push({ always: true, label: `Search by meaning: “${q}”`, icon: '🔍', kind: 'Search', run: () => go(`#/search/${encodeURIComponent(q)}`) });
-    out.push({ always: true, label: `Investigate “${q}”`, icon: '🕵️', kind: 'Command', run: () => startInvestigation({ query: q }) });
-    out.push({ always: true, label: `Follow news about “${q}”`, icon: '📰', kind: 'Command', run: () => addFeed(q, '').then((feed) => { toast(`Following ${feed.title}`); go(`#/feed/${feed.id}`); }).catch((err) => toast(err.message, 5000)) });
-  }
-  return out;
-}
-
-/** How well a label matches what was typed (-1: not at all). */
-function cmdScore(label, q) {
-  const s = label.toLowerCase();
-  const i = s.indexOf(q);
-  if (i === 0) return 100 - s.length / 100;
-  if (i > 0) return (/[\s:(“/-]/.test(s[i - 1]) ? 80 : 60) - i / 50;
-  const words = q.split(/\s+/).filter(Boolean);
-  if (words.length > 1 && words.every((w) => s.includes(w))) return 50;
-  let j = 0, gaps = 0, last = -1;
-  for (let k = 0; k < s.length && j < q.length; k++) if (s[k] === q[j]) { if (last >= 0) gaps += k - last - 1; last = k; j++; }
-  return j === q.length && gaps < 12 ? 30 - gaps : -1;
-}
-
-function renderCmd() {
-  const q = $('#cmdkInput').value.trim().toLowerCase();
-  const all = cmdItems($('#cmdkInput').value.trim());
-  cmdShown = q
-    ? [...all.filter((x) => !x.always).map((x) => [x, cmdScore(x.label, q)]).filter(([, n]) => n >= 0).sort((a, b) => b[1] - a[1]).slice(0, 40).map(([x]) => x), ...all.filter((x) => x.always)]
-    : all.filter((x) => x.kind === 'Go to' || x.kind === 'Command');
-  cmdSel = Math.min(cmdSel, Math.max(0, cmdShown.length - 1));
-  $('#cmdkList').innerHTML = cmdShown.length
-    ? cmdShown.map((x, i) => `<li role="option" id="cmd-${i}" data-i="${i}" aria-selected="${i === cmdSel}"><span class="ci" aria-hidden="true">${esc(x.icon)}</span><span class="cl">${esc(x.label)}</span><span class="ck">${esc(x.hint || x.kind)}</span>${x.key ? `<kbd>${esc(x.key)}</kbd>` : ''}</li>`).join('')
-    : '<li class="cmdk-none" role="presentation">Nothing matches.</li>';
-  markCmd();
-}
-
-function markCmd() {
-  for (const li of $('#cmdkList').querySelectorAll('[data-i]')) li.setAttribute('aria-selected', String(+li.dataset.i === cmdSel));
-  const cur = $(`#cmd-${cmdSel}`);
-  if (cur) { $('#cmdkInput').setAttribute('aria-activedescendant', cur.id); cur.scrollIntoView({ block: 'nearest' }); }
-  else $('#cmdkInput').removeAttribute('aria-activedescendant');
-}
-
-function openCmd() {
-  hideMenu(false);
-  $('#cmdkInput').value = '';
-  cmdSel = 0;
-  renderCmd();
-  $('#cmdk').showModal();
-  $('#cmdkInput').focus();
-}
-
-function runCmd(item) {
-  if (!item) return;
-  $('#cmdk').close();
-  closeSidebar();
-  item.run();
-}
-
-// ---------- desktop: automatic backup to a folder ----------
-
-const AB_KEEP = 7;
-const abSupported = () => 'showDirectoryPicker' in window;
-const abState = () => store.get('autoBackup', null); // { name, last, encrypt, pass, error, broken }
-const saveAB = (patch) => store.set('autoBackup', { ...abState(), ...patch });
-
-// The folder itself lives in its own small database, read only when a backup runs:
-// some private windows crash while reading a saved folder, and the reader must still open.
-const HANDLE_DB = 'salareader-folder';
-let abDir = null;
-function handleOp(mode, fn) {
-  return new Promise((resolve, reject) => {
-    const r = indexedDB.open(HANDLE_DB, 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('h');
-    r.onerror = () => reject(r.error);
-    r.onsuccess = () => {
-      const db = r.result;
-      const tx = db.transaction('h', mode);
-      const req = fn(tx.objectStore('h'));
-      tx.oncomplete = () => { db.close(); resolve(req?.result); };
-      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
-    };
-  });
-}
-async function abFolder() {
-  if (abDir) return abDir;
-  const ab = abState();
-  if (!ab?.name || ab.broken) return null;
-  // If the last read never finished (the window crashed), don't try again here.
-  try {
-    if (localStorage.getItem('srl.abReading')) { localStorage.removeItem('srl.abReading'); saveAB({ broken: true }); return null; }
-    localStorage.setItem('srl.abReading', '1');
-  } catch { /* blocked */ }
-  try { abDir = (await handleOp('readonly', (st) => st.get('dir'))) || null; } catch { abDir = null; }
-  try { localStorage.removeItem('srl.abReading'); } catch { /* blocked */ }
-  return abDir;
-}
-async function setABFolder(dir) {
-  abDir = dir;
-  await handleOp('readwrite', (st) => (dir ? st.put(dir, 'dir') : st.delete('dir')));
-}
-
-/** At start: is the folder still allowed? (Browsers ask again after a restart unless the app is installed.) */
-async function abCheck() {
-  if (!abState()?.name || !abSupported()) return;
-  const dir = await abFolder();
-  if (!dir) { renderSidebar(); return; }
-  try { S.abPaused = (await dir.queryPermission({ mode: 'readwrite' })) !== 'granted'; } catch { S.abPaused = true; }
-  if (S.abPaused) renderSidebar();
-}
-
-async function abChoose() {
-  let dir;
-  try { dir = await window.showDirectoryPicker({ id: 'salareader-backup', mode: 'readwrite', startIn: 'documents' }); } catch { return; }
-  try { await setABFolder(dir); } catch (err) { toast(`This browser can't remember the folder: ${err.message || err}`, 5000); return; }
-  saveAB({ name: dir.name, last: 0, error: '', broken: false });
-  await abWrite(true);
-  if (!abState()?.error) toast(`✓ Backing up to “${dir.name}” every day`, 4000);
-}
-
-async function abStop() {
-  store.del('autoBackup');
-  abDir = null;
-  S.abPaused = false;
-  await setABFolder(null).catch(() => {});
-}
-
-/** Writes today's backup if it's due (or now, when asked). */
-async function abWrite(force) {
-  const ab = abState();
-  if (!ab?.name || !abSupported()) return;
-  if (!force && ab.last && Date.now() - ab.last < 20 * 36e5) return;
-  const dir = await abFolder();
-  if (!dir) { if (force) toast('Choose the backup folder again (Settings → Automatic backup)', 5000); renderABSettings(); return; }
-  let perm = 'denied';
-  try {
-    perm = await dir.queryPermission({ mode: 'readwrite' });
-    if (perm !== 'granted' && force) perm = await dir.requestPermission({ mode: 'readwrite' });
-  } catch { /* the folder is gone */ }
-  S.abPaused = perm !== 'granted';
-  if (S.abPaused) { renderSidebar(); renderABSettings(); if (force) toast('The browser needs your OK to write to the backup folder', 4000); return; }
-  try {
-    const encrypt = !!(ab.encrypt && ab.pass);
-    let text = JSON.stringify(await buildBackup(encrypt));
-    if (encrypt) text = JSON.stringify(await encryptBackup(text, ab.pass));
-    const put = async (name) => {
-      const fh = await dir.getFileHandle(name, { create: true });
-      const w = await fh.createWritable();
-      await w.write(text);
-      await w.close();
-    };
-    await put(`salareader-backup-${today()}.json`);
-    await put('salareader-backup.json');
-    const dated = [];
-    for await (const [name, h] of dir.entries()) if (h.kind === 'file' && /^salareader-backup-\d{4}-\d{2}-\d{2}\.json$/.test(name)) dated.push(name);
-    for (const name of dated.sort().reverse().slice(AB_KEEP)) await dir.removeEntry(name).catch(() => {});
-    saveAB({ last: Date.now(), error: '' });
-    if (force) toast(`✓ Backed up to “${ab.name}”${encrypt ? ', encrypted' : ''}`);
-  } catch (err) {
-    saveAB({ error: err.message || String(err) });
-    if (force) toast(`Backup failed: ${err.message || err}`, 5000);
-  }
-  renderSidebar();
-  renderABSettings();
-}
-
-function renderABSettings() {
-  const ok = abSupported();
-  $('#abBox').hidden = !ok;
-  $('#abUnsupported').hidden = ok;
-  if (!ok) return;
-  const ab = abState();
-  const on = !!ab?.name;
-  $('#abEncrypt').checked = !!(ab?.encrypt && ab.pass);
-  $('#abChoose').textContent = on ? 'Change folder…' : 'Choose folder…';
-  $('#abNow').hidden = $('#abStop').hidden = !on;
-  $('#abStatus').textContent = !on ? 'Off.'
-    : ab.broken ? `This window couldn't open the folder “${ab.name}” (private windows often can't). Choose it again in a normal window.`
-    : `${S.abPaused ? '⏸ Paused until you press Back up now (the browser asks before writing to the folder again).' : '✓ On:'} backing up every day to the folder “${ab.name}”${ab.encrypt && ab.pass ? ', encrypted' : ''}.${ab.last ? ` Last backup ${agoText(ab.last)}.` : ''}${ab.error ? ` The last try failed: ${ab.error}` : ''}`;
-}
-
-/** A small passphrase dialog. Resolves to the passphrase, or null if cancelled. */
-function askPass({ title, hint, twice = false }) {
-  const d = $('#passDialog');
-  $('#passTitle').textContent = title;
-  $('#passHint').textContent = hint;
-  $('#pass1').value = $('#pass2').value = '';
-  $('#pass2Wrap').hidden = !twice;
-  $('#passStatus').textContent = '';
-  d.returnValue = '';
-  d.showModal();
-  $('#pass1').focus();
-  return new Promise((resolve) => {
-    const form = d.querySelector('form');
-    const submit = (e) => {
-      if (e.submitter?.value !== 'ok') return;
-      const p = $('#pass1').value;
-      if (p.length < 8) { e.preventDefault(); $('#passStatus').textContent = 'Use at least 8 characters.'; return; }
-      if (twice && p !== $('#pass2').value) { e.preventDefault(); $('#passStatus').textContent = "The two don't match."; return; }
-    };
-    form.addEventListener('submit', submit);
-    d.addEventListener('close', () => { form.removeEventListener('submit', submit); resolve(d.returnValue === 'ok' ? $('#pass1').value : null); $('#pass1').value = $('#pass2').value = ''; }, { once: true });
-  });
-}
-
-// AES-GCM with a key from the passphrase (PBKDF2, SHA-256). Everything happens in this browser.
-const b64 = (buf) => { const a = new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000)); return btoa(s); };
-const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-async function passKey(pass, salt, iterations) {
-  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-}
-async function encryptBackup(text, pass) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const iterations = 310000;
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await passKey(pass, salt, iterations), new TextEncoder().encode(text));
-  return { app: 'salareader', encrypted: 'AES-GCM/PBKDF2-SHA256', iterations, exported: new Date().toISOString(), salt: b64(salt), iv: b64(iv), data: b64(data) };
-}
-async function decryptBackup(env, pass) {
-  try {
-    const key = await passKey(pass, unb64(env.salt), +env.iterations || 310000);
-    return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(env.iv) }, key, unb64(env.data))));
-  } catch { throw new Error('Wrong passphrase, or the file is damaged.'); }
-}
-
 // ---------- start ----------
 
-async function start() {
+export async function start() {
   await loadStore();
   loadState();
   initResizers();

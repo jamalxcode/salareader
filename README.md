@@ -6,7 +6,8 @@ The old Google Reader, with the AI search Feedly has. It's a fast RSS reader wit
 
 ## What it does
 
-- **Reader layout:** subscriptions in folders with unread counts, All items, Starred, a list view and an expanded view, and Mark all as read. Like Google Reader, the sidebar hides feeds with nothing unread, feeds that can't be read (failing or retired; see 🩺 Feed health), and folders left empty by that; **Show all** at the Subscriptions heading (or `Ctrl`+`K`) brings them back. The feed you're reading always stays listed. **⟳ Refresh**, right under ＋ Subscribe (or `r`, or ⟳ in the top bar), reads every working feed now and says how many new articles came in; failing feeds keep their retry schedule.
+- **A calm first visit:** a new reader starts with only the last two days unread (at least the newest 50), not two months of every catalog feed; older articles are under *All*. Home has one main action (*Start reading*), with ✨ *Brief me* next to it and a swipe round or a surprise as links. **Make it yours** asks what you're into (Tech, Science, World news…) and adds three good feeds for each pick from Discover. The backup reminder waits until there's something of yours to back up, and *Your week* and achievements wait until you've read something.
+- **Reader layout:** subscriptions in folders with unread counts, All items, Starred, a list view and an expanded view, and Mark all as read. Your subscriptions come first in the sidebar, then AI topics, investigations and the smart folders (closed until you open them). Like Google Reader, the sidebar hides feeds with nothing unread, feeds that can't be read (failing or retired; see 🩺 Feed health), and folders left empty by that; **Show all** at the Subscriptions heading (or `Ctrl`+`K`) brings them back. The feed you're reading always stays listed. **⟳ Refresh**, right under ＋ Subscribe (or `r`, or ⟳ in the top bar), reads every working feed now and says how many new articles came in; failing feeds keep their retry schedule.
 - **Keyboard first:** `j`/`k` next/previous, `o` open, `s` star, `m` read/unread, `v` open original, `Shift`+`A` mark all read, `/` search, `t` swipe round, `g h`/`g a`/`g s` to jump. Press `?` for the full list.
 - **✨ AI search:** search by meaning, so “cheap electric cars” also finds “EV prices drop below $25k”. A small AI model runs in your browser, so it's free and private. ⚙ Settings → *Languages* picks it: **English** (all-MiniLM-L6-v2, about 25 MB, the default) or **Multilingual** (paraphrase-multilingual-MiniLM-L12-v2, about 120 MB, 50+ languages including Arabic, Persian, Russian and Armenian), which matches by meaning across languages, so an English topic also finds Arabic articles on the same story. The catalog has search data for both; your own feeds and topics are worked out again for the new model in the background.
 - **✨ AI topics:** follow a subject across every feed, like Feedly's Leo. Each topic gets its own unread count in the sidebar.
@@ -20,6 +21,7 @@ The old Google Reader, with the AI search Feedly has. It's a fast RSS reader wit
   - **◫ Reading pane** (`3`): the article list on the left and the open article on the right, as in Outlook or Reeder. `j`/`k` move through the list, `Space` pages through the article and then on to the next one, and the line between them can be dragged. Windows narrower than 1,000 points use the list view instead.
   - **Install it as an app** (⤓ in the top bar, in Chrome and Edge; in Safari on a Mac, *File → Add to Dock*): its own window, a Dock or taskbar icon showing your unread count, and it opens offline. It also asks the browser to keep your data permanently.
   - **Automatic backup to a folder** (⚙ Settings, Chrome and Edge): a backup every day into a folder you pick, the last 7 days kept. Pick a folder in iCloud Drive, Dropbox, OneDrive or Google Drive and your other computers get it too. Optionally encrypted with a passphrase (AES-256), which then includes your API keys.
+  - **🔄 Sync between your computers** (on with automatic backup): computers that back up to the same cloud folder share subscriptions, read marks, stars, AI topics, mutes and highlights. Each writes a small `salareader-sync-….json` there a little after you change something, and reads the others' when it opens, when you come back to it, and every few minutes. Adding or removing a feed, a star or a topic on one computer does the same on the others; reading an article marks it read everywhere. Encrypted backups encrypt the sync file too (use the same passphrase on each computer). Nothing goes through Sala Reader: the cloud drive's own app carries the files.
   - **Right-click menus** on articles (star, mark read, mark everything above or below as read, open or copy the link, dig deeper), feeds (refresh, edit, copy the address, share, unsubscribe), folders, topics, smart folders and investigations. Text and links inside an article keep the browser's own menu.
   - **Command palette** (`Ctrl`+`K` or `⌘`+`K`): type to go to any feed, folder, topic or investigation, or run any command (layout, sort, theme, text size, AI assistant, backup…). Typing anything else offers to search for it by meaning, investigate it, or follow it as a news search.
   - **Text size and font** (**Aa** in the top bar, or `+` and `−`): size, serif or sans-serif, line width and line spacing for articles, kept with your settings.
@@ -57,6 +59,7 @@ The old Google Reader, with the AI search Feedly has. It's a fast RSS reader wit
   - **🧭 Topics:** Politics, Conflict & security, Business & money, Tech, AI, Crypto, Science & space, Health, Climate, Cybersecurity, Sport, Games, Culture and Programming, from the headline, summary, the feed's categories and your folder names (a feed in a "Crypto" folder counts as crypto).
   - **🔎 By kind:** Last 24 hours, Videos, Podcasts & audio (from the feed's attached files), Long reads (1,200+ words) and Opinion & analysis.
   - Empty ones are hidden. It all happens on your device.
+- **Link posts** (Hacker News and similar feeds that send only "Article URL: … Points: …"): the list shows the site, points and comments; opening one shows a link to the discussion and loads the article itself through the relay.
 - **📄 Full article:** for feeds that send only a summary, the button gets the article's text and pictures through the relay (no ads, scripts or trackers), and **Feed version** switches back.
 - **Organise:** ✎ Edit on a feed renames it, changes its folders (it can be in several) or shows its address. Drag a feed onto a folder to move it. Folders have ✎ Rename, ⇪ Share folder and Delete folder (keep its feeds, or unsubscribe them too).
 - **Reading your way:** newest or oldest first and unread or all, remembered per feed, folder and topic; the layout (list, expanded or reading pane) applies everywhere. ✓ Mark read ▾ marks all, or only articles older than a day or a week. On phones, swipe an article right to star it, left to mark it read, and pull down to refresh.
@@ -65,7 +68,7 @@ The old Google Reader, with the AI search Feedly has. It's a fast RSS reader wit
 - **Bring your feeds:** import OPML from Feedly, Inoreader or any reader, and export OPML. A feed can be in several folders, as in Google Reader and Feedly: it shows in each, and its articles count once. Re-importing a file adds missing folders to feeds you already have.
 - **YouTube channels:** Feedly-style addresses (`youtube.com/playlist?list=UU…`, `/channel/UC…`, `/user/…`) are read through YouTube's RSS feed, with thumbnails and descriptions.
 - **Many feeds:** the feeds you read most are fetched first; sites that can be read directly are fetched in parallel, and only the relay's requests are paced. With 1,700 feeds the page stays responsive while they arrive (redraws are spaced out when they get costly, and the subscription list is saved once per batch rather than after every feed). Installed as an app in Chrome or Edge, it also refreshes your most-read feeds in the background now and then, so they're ready the moment you open it. Each of your own feeds is fetched as often as it posts (every 30 minutes for busy feeds, up to twice a day for quiet ones, daily for silent ones). Failing feeds back off: hourly, every 6 hours, then daily. This keeps even a 1,000-feed reader within the shared relay's allowance.
-- **Move devices:** ⚙ Settings → *Export backup* saves everything to one file. *Import backup* on the other device restores it. API keys are left out unless you tick the box.
+- **Move devices:** ⚙ Settings → *Export backup* saves everything to one file. *Import backup* on the other device restores it. API keys are left out unless you tick the box. Between computers with Chrome or Edge, 🔄 sync through a cloud folder keeps them in step (see above).
 
 ## Rules
 
@@ -94,7 +97,7 @@ These are the rules Sala Reader is built to. Every feature has to fit them; a fe
 
 ## Privacy policy
 
-*Last updated 24 November 2026.*
+*Last updated 31 December 2026.*
 
 Sala Reader is a web app at reader.sala.company. This policy covers the app, the shared relay and the scheduled feed updates. In short: **Sala Reader does not collect, store, share or sell your personal data. Your reader lives on your device.**
 
@@ -114,6 +117,8 @@ Everything you do in Sala Reader is stored **only on your device**, in the brows
 Your phone and your laptop each have their own reader, and clearing the browser's site data erases it. Sala Reader has no copy and cannot recover it. A few display preferences (such as the width of the sidebar) are kept in the browser's local storage on that device.
 
 If you turn on **automatic backup**, the browser also writes a backup file each day into the folder you picked on your computer. It goes straight from the browser to that folder; if the folder is in a cloud drive (iCloud Drive, Dropbox, OneDrive, Google Drive), that company stores it under your account and its terms. With a passphrase the file is encrypted (AES-256-GCM, key derived with PBKDF2-SHA-256) before it's written, so the cloud drive can't read it. The passphrase is kept on your device only and can't be recovered.
+
+With **sync** on (part of automatic backup), the browser also writes a small sync file to that folder (your subscriptions, read marks, stars, AI topics, mutes and highlights, plus a random id for this computer and a name for it such as “Mac · Chrome”), and reads the sync files your other computers put there. It's encrypted the same way when you use a passphrase. As with backups, it goes only between your browser and your folder.
 
 ### Your control
 
@@ -183,7 +188,7 @@ cron-job.org ──(every 30 min)──▶ GitHub API: run update.yml
 - **`.github/workflows/update.yml`** fetches the feeds, saves the data and deploys the site. It runs on every push to `main`, and whenever cron-job.org calls it.
 - **`scripts/fetch.mjs`** applies the same dead-or-alive rules to the catalog's feeds: it looks for moved feeds, retires dead ones (checked again weekly), and writes a **Catalog feed health** report on each run's summary page in Actions, listing feeds to remove or update in `feeds.json`. It parses RSS, RSS 1.0 (RDF) and Atom. It keeps 60 days of items, at most 150 per feed, and computes an AI vector for each new item. It writes:
   - `data/index.json`: the feeds and the article list;
-  - `data/content.json`: full article text for every feed in one file, loaded when you open an article;
+  - `data/days/<date>.json`: full article text, one file per day the articles came out (across every feed, so the server can't tell which feeds you read). `index.json` lists each day with a hash of its contents, so the page asks for the same address until that day changes and the browser keeps its copy: opening an article downloads only that day's file, and a new run only changes the newest days;
   - `data/vectors.json` and `data/vectors-multi.json`: the AI vectors for the English and multilingual models, loaded when you search;
   - `data/seen.json`: when each item was first seen, so feeds without dates still sort sensibly.
 - **The `data` branch** keeps the last run's data, so history survives between runs. It's force-pushed as a single commit, so the repo doesn't grow.
@@ -194,7 +199,13 @@ cron-job.org ──(every 30 min)──▶ GitHub API: run update.yml
 ```
 index.html          the page: header, sidebar, article column, investigation panel, dialogs
 style.css           layout, themes (Light, Dark, Paper, Classic 2008), colour tokens
-app.js              the reader: storage, feeds, views, search, smart folders, investigations
+app.js              the core: storage, the catalog, feeds, views, search, rendering, events
+personal.js         For you, developing stories, mutes, tidy-up tips, highlights, swipe rounds, recap
+investigate.js      investigations with an AI assistant in the side panel
+reading.js          reading time, paywall marks, translate, morning brief
+backup.js           export/import, automatic backups to a folder, sync between computers
+desktop.js          reading pane, background refresh, text size, app install, right-click menus, palette
+sync.js             the sync merge rules (no page code; tested in Node)
 sw.js               offline worker: lets the app install and open offline (this site's own files only)
 manifest.webmanifest, icon-*.png   the installable app's name and icons
 ai.js               AI: the six assistants, Grok live search, the embedding worker pool
@@ -212,7 +223,7 @@ tests/site-check.mjs          end-to-end check of the live site in Chromium
 
 **Inside the browser.** `app.js` keeps everything in one IndexedDB database (`salareader`), in a key-value store plus a separate store for article bodies, and syncs open tabs through a BroadcastChannel. Feeds are parsed on the device (RSS, RDF and Atom). The AI search model (MiniLM, about 25 MB, or the multilingual one, about 120 MB) runs in up to four Web Workers; vectors for your own articles are worked out in the background, newest first, and saved per feed. Smart folders and the "same story in several feeds" check run in small chunks so scrolling stays smooth.
 
-**The screen.** In the reading pane layout, the middle splits into the article list and the open article. Otherwise: a narrow, shaded sidebar on the left (Home, All items, Starred, smart folders, AI topics, investigations, subscriptions); the article column in the middle, white and widest, with a one-line header of compact coloured commands; and, when you dig into something, a grey investigation panel on the right. Both side columns can be dragged wider or narrower. On phones the sidebar slides in from ☰ and an investigation takes the whole screen.
+**The screen.** In the reading pane layout, the middle splits into the article list and the open article. Otherwise: a narrow, shaded sidebar on the left (Home, All items, Starred, For you, subscriptions, AI topics, investigations, smart folders); the article column in the middle, white and widest, with a one-line header of compact coloured commands; and, when you dig into something, a grey investigation panel on the right. Both side columns can be dragged wider or narrower. On phones the sidebar slides in from ☰ and an investigation takes the whole screen.
 
 ### How it was built
 
@@ -302,7 +313,7 @@ python3 -m http.server 8000     # then open http://localhost:8000
 Every push runs **Tests** (`.github/workflows/tests.yml`):
 
 - **Unit tests** (`tests/unit`): the shared catalog's dead-or-alive rules.
-- **Browser tests** (`tests/browser`): about 35 end-to-end cases in headless Chromium, covering importing and reading, backups (plain and encrypted), multi-tab safety, relay modes, moved and dead feeds, news searches, AI search staying responsive, smart folders, investigations, colour contrast and accessibility, the reading pane, right-click menus, the command palette, text controls, the installable app, background refresh, and 1,700 feeds staying responsive. Everything runs on the test machine: the site with test data, stand-in feed sites (working, gone, down, blocking, not a feed, quiet), and the relay running `relay/worker.js`. Nothing is fetched from the internet.
+- **Browser tests** (`tests/browser`): about 45 end-to-end cases in headless Chromium, covering importing and reading, backups (plain and encrypted), multi-tab safety, relay modes, moved and dead feeds, news searches, AI search staying responsive, smart folders, investigations, colour contrast and accessibility, the reading pane, right-click menus, the command palette, text controls, the installable app, background refresh, and 1,700 feeds staying responsive. Everything runs on the test machine: the site with test data, stand-in feed sites (working, gone, down, blocking, not a feed, quiet), and the relay running `relay/worker.js`. Nothing is fetched from the internet.
 
 Run them yourself:
 

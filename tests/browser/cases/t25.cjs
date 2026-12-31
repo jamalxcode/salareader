@@ -25,6 +25,8 @@ const rss = (u) => { const [lang, items] = feeds[u]; return `<?xml version="1.0"
   const rows = await p.$$eval('#sidebar .smart-group', (gs) => gs.map((g) => g.querySelector('.group-name').textContent + ': ' + [...g.querySelectorAll('.nav-item.smart')].map((a) => a.textContent.replace(/\s+/g, ' ').trim()).join(', ')));
   console.log(rows.join('\n'));
   await p.screenshot({ path: T + '/shot-smart.png', clip: { x: 0, y: 0, width: 420, height: 1000 } });
+  // The smart folder groups start closed: open Languages.
+  await p.click('.smart-group .group-name'); await p.waitForTimeout(200);
   await p.click('a[href="#/smart/lang%3Aar"]'); await p.waitForSelector('article.entry');
   console.log('Arabic view:', await p.$eval('#viewHeader h1', (e) => e.textContent), '|', await p.$$eval('article.entry .t', (a) => a.map((x) => x.textContent)), '| unread/all toggle shown:', !!(await p.$('[data-act="allitems"]')));
   await p.click('article.entry .line'); await p.waitForTimeout(300);

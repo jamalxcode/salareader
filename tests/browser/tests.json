@@ -271,7 +271,7 @@
     "name": "Automatic folder backup, encryption, restore, crash guard",
     "expect": [
       "after choose: ✓ On: backing up every day",
-      "file count: 8",
+      "file count: 9",
       "keys inside\\? plaintext visible: false",
       "wrong pass toast: Wrong passphrase",
       "restored starred: 1 → 1",
@@ -377,7 +377,7 @@
       "brief: .*A busy night\\..* \\| cites: 2",
       "kept for the day \\(no new request\\): true",
       "hidden for today: true",
-      "visible actions: \\[\\s*'☆ Star',\\s*'(● Mark read|◌ Keep unread)',\\s*'Open original ↗',\\s*'📄 Full article',\\s*'🌐 Translate',\\s*'✨ Summarize'\\s*\\]",
+      "visible actions: \\[\\s*'☆ Star',\\s*'Open original ↗',\\s*'📄 Full article',\\s*'🌐 Translate',\\s*'✨ Summarize'\\s*\\]",
       "assistant translation: English text 1 ↗ \\| 🌐 Translated from Arabic into English by DeepSeek\\.",
       "browser translator: \\(en\\) .* \\| 🌐 Translated from Arabic into English by this browser, on this device\\.",
       "original back: true",
@@ -385,6 +385,40 @@
       "meta: .*5 min read · 🔒 often paywalled \\| translate shown: false",
       "more menu opens: true",
       "AI requests: \\[ 'brief', 'translate' \\]"
+    ]
+  },
+  "t49.cjs": {
+    "name": "Sync between computers through the backup folder",
+    "expect": [
+      "A sync on: true",
+      "A wrote: 1 sync file",
+      "B toast: 🔄 From A: 2 starred",
+      "B starred: true \\| B subs \\d+ of \\d+ \\(first sync adds, never removes\\)",
+      "B status: true",
+      "after A unstarred: false,true",
+      "B wrote its own file: true",
+      "sync off: true \\| unsubscribed feed on A still on B: true"
+    ]
+  },
+  "t50.cjs": {
+    "name": "First visit: two days unread, calm Home, interest picker; link posts; toolbar; full text by day",
+    "expect": [
+      "hero: You have 50 unread articles from 3 feeds\\.",
+      "main buttons: Start reading → \\| ✨ Brief me on what's new \\| more: Or ⚡ play a swipe round · 🎲 surprise me",
+      "device card: false \\| your week: false \\| picker: Tech,Science",
+      "fresh picks: 6 \\| first two from different feeds: true",
+      "sidebar order ok: true \\| smart groups closed: true",
+      "add button: Add feeds for 1 interest enabled=true",
+      "toast: Added 2 feeds\\.",
+      "own feeds: Fake Atom in Tech, Fake RSS in Tech",
+      "after: picker false \\| device card true",
+      "snippet:  – tinydb\\.example · 5 points · 2 comments",
+      "link post: 🔗 tinydb\\.example · 5 points · 2 comments 💬 Read the 2 comments ↗",
+      "then the article: true",
+      "toolbar: ☆ Star \\| Open original ↗ \\| 📄 Feed version \\| ✨ Summarize \\| ⋯ More",
+      "keep unread in More: true",
+      "badge pop-up after the first article: false",
+      "full text asked: /data/days/2026-11-02\\.json\\?h=aaaa1111$"
     ]
   }
 }

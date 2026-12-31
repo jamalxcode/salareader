@@ -13,7 +13,7 @@ npm ci                              # root deps: @huggingface/transformers, fast
 node scripts/fetch.mjs              # = npm run fetch; builds data/ from feeds.json (SKIP_EMBED=1 skips AI vectors)
 python3 -m http.server 8000         # serve the site locally
 
-node --test tests/unit/*.test.mjs   # unit tests (catalog dead-or-alive rules in scripts/fetch.mjs)
+node --test tests/unit/*.test.mjs   # unit tests (catalog dead-or-alive rules, extras.js, sync.js)
 
 cd tests/browser && npm ci && npx playwright install chromium
 node run.mjs                        # all browser tests (in tests/browser)
@@ -29,16 +29,19 @@ There is no lint script. `fetch.mjs` also honors `FEEDS_FILE`, `DATA_DIR`, `MODE
 ## Architecture
 
 - `index.html`: page shell (header, sidebar, article column, investigation panel, dialogs). Loads DOMPurify from jsDelivr (pinned with SRI) and `app.js` as a module.
-- `app.js`: the reader: storage (IndexedDB `salareader`: key-value store plus a separate store for article bodies; localStorage fallback and a few `sr.*` / `srl.*` display prefs such as `sr.theme`), multi-tab sync via `BroadcastChannel('salareader')`, feed fetching/parsing (RSS, RDF, Atom), views, keyboard, search, feed health/retirement, moved-feed discovery, investigations, backups (incl. AES-GCM encrypted folder backups via a separate handle DB).
+- `app.js`: the reader: storage (IndexedDB `salareader`: key-value store plus a separate store for article bodies; localStorage fallback and a few `sr.*` / `srl.*` display prefs such as `sr.theme`), multi-tab sync via `BroadcastChannel('salareader')`, the catalog (full text per day via `itemHtml`), feed fetching/parsing (RSS, RDF, Atom), views, rendering (Home, sidebar), keyboard and click events, search, feed health/retirement, moved-feed discovery.
+- Page modules split out of app.js (each imports what it needs from `./app.js`, which exports those names; ES module cycles are fine because cross-module calls happen at runtime, but a module must not use app.js `let`/`const` while loading, and must not assign app.js variables: use setters such as `freezeStore`, `haltRefresh`, `setSyncHook`): `personal.js` (For you, stories, mutes, tidy, highlights, swipe rounds, recap, achievements), `investigate.js` (investigations), `reading.js` (reading time, paywalls, translate, morning brief), `backup.js` (export/import, AES-GCM encrypted folder backups via a separate handle DB, sync between computers), `desktop.js` (reading pane, background prefetch, text size, install/badge, right-click menus, Ctrl+K palette).
+- `sync.js`: pure merge rules for sync through the backup folder (each computer writes `salareader-sync-<id>.json`; three-way merge with a per-peer base so deletions travel; read marks only add up). Stores `device`, `syncState` (not in backups).
 - `ai.js`: the six AI assistants, Grok live search (`x_search`/`web_search`), embedding worker pool.
 - `embed-worker.js`: runs the MiniLM embedding model (transformers.js) in Web Workers (up to four).
 - `smart.js`: smart folders: language detection, topics, kinds.
-- `extras.js`: pure helpers for For you (learn/tasteScore), developing stories (clusterStories), achievements (BADGES) and the recap picture; app.js wires them (stores `taste`, `mutes`, `highlights`, `log`, `kept`, `stats`, `badges`, all in backups except `kept`).
+- First visit: `freshStart` (app.js) marks catalog items older than two days read when the catalog has over 200 items (keeps the newest 50); Home shows a *Make it yours* interest picker (Discover categories) until `welcomed` is stored.
+- `extras.js`: pure helpers for For you (learn/tasteScore), developing stories (clusterStories), achievements (BADGES) and the recap picture; personal.js wires them (stores `taste`, `mutes`, `highlights`, `log`, `kept`, `stats`, `badges`, all in backups except `kept`).
 - `style.css`: layout and themes (Light, Dark, Paper, Classic 2008), colour tokens (WCAG AA required).
-- `sw.js`: service worker, same-origin files only, network-first with cached fallback; cache name `salareader-v3`, `SHELL` lists the app files.
+- `sw.js`: service worker, same-origin files only, network-first with cached fallback; cache name `salareader-v4`, `SHELL` lists the app files.
 - `manifest.webmanifest`, `icon*.png`, `icon.svg`: PWA install.
 - `feeds.json`: the shared catalog (everyone starts subscribed). `directory.json`: hand-picked Discover feeds.
-- `scripts/fetch.mjs`: scheduled catalog fetch: merges with the previous run, applies dead-or-alive rules, keeps 60 days / 150 items per feed, computes vectors, writes `data/index.json`, `data/content.json`, `data/vectors.json`, `data/vectors-multi.json`, `data/seen.json`, and a health report to the Actions step summary. Exports `failKind`, `judge`, `DEAD_AFTER` for tests.
+- `scripts/fetch.mjs`: scheduled catalog fetch: merges with the previous run, applies dead-or-alive rules, keeps 60 days / 150 items per feed, computes vectors, writes `data/index.json` (with `content: {day: hash}`), `data/days/<YYYY-MM-DD>.json` (full text by publish day, UTC; the page fetches `days/<day>.json?h=<hash>` so unchanged days stay cached), `data/vectors.json`, `data/vectors-multi.json`, `data/seen.json`, and a health report to the Actions step summary. Exports `failKind`, `judge`, `DEAD_AFTER`, `dayOf` for tests.
 - `relay/worker.js` + `relay/wrangler.toml`: Cloudflare Worker relay (feeds only, `?mode=article` for Full article text, Origin check, rate limit, 10-min cache, no logs). Deployed separately to Cloudflare (dashboard or `npx wrangler deploy` in `relay/`), not by Pages.
 - `tests/unit/`: node:test. `tests/browser/`: own package.json; `run.mjs` starts local stand-ins (site with fixture data, fake feed servers in `servers/`, the relay) and runs `cases/t*.cjs` in headless Chromium; `tests.json` lists each case and the output lines it must print. Nothing hits the internet.
 

@@ -924,7 +924,7 @@ dialog.triage[open] { display: flex; flex-direction: column; }
 .badges li.off .b-ico { filter: grayscale(1); }
 .badges .b-ico { font-size: 26px; flex: none; }
 .badges li span span { display: block; font-size: 12px; }
-.badge-toast { position: fixed; left: 16px; bottom: 16px; z-index: 90; display: flex; gap: 12px; align-items: center; max-width: min(380px, calc(100vw - 32px)); padding: 12px 16px; border-radius: 14px; background: var(--text); color: var(--bg); box-shadow: 0 8px 28px rgba(0, 0, 0, .3); transform: translateY(20px); opacity: 0; transition: transform .25s ease, opacity .25s ease; }
+.badge-toast { position: fixed; right: 16px; bottom: 16px; z-index: 90; display: flex; gap: 12px; align-items: center; max-width: min(380px, calc(100vw - 32px)); padding: 12px 16px; border-radius: 14px; background: var(--text); color: var(--bg); box-shadow: 0 8px 28px rgba(0, 0, 0, .3); transform: translateY(20px); opacity: 0; transition: transform .25s ease, opacity .25s ease; }
 .badge-toast[hidden] { display: none; }
 .badge-toast.show { transform: none; opacity: 1; }
 .badge-toast .b-ico { font-size: 30px; }
@@ -956,3 +956,26 @@ dialog.triage[open] { display: flex; flex-direction: column; }
 .morning-body p { margin: 6px 0; }
 .morning-body ul { margin: 6px 0; padding-left: 20px; }
 .inline-check { display: inline-flex; align-items: center; gap: 6px; margin: 0 0 0 8px; font-size: 13px; color: var(--text-2); }
+
+/* Home: one main action, the rest as links */
+.hero .hero-more { margin: 12px 0 0; font-size: 14px; color: var(--text-2); }
+.hero .hero-more .linkish { font-size: inherit; }
+
+/* First visit: pick interests */
+.welcome { margin: 20px 0; padding: 18px 20px; border: 1px solid var(--border); border-radius: 14px; }
+.welcome h2 { margin: 0 0 4px; font-size: 18px; }
+.welcome > p { margin: 0 0 12px; color: var(--text-2); }
+.welcome .chips { margin-bottom: 14px; }
+.welcome .chip { cursor: pointer; }
+.welcome .chip.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.welcome-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.welcome-status { font-size: 14px; color: var(--text-2); }
+
+/* Link posts (Hacker News and the like) */
+.link-post { padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; }
+.link-post p { margin: 0; }
+.link-post .lp-line { font-size: 15px; }
+.link-post .lp-actions { margin-top: 10px; }
+.link-post.compact { padding: 8px 12px; margin-bottom: 16px; }
+.link-post.compact .lp-actions { display: inline; margin: 0 0 0 8px; }
+.link-post.compact p { display: inline; }

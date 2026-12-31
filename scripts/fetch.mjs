@@ -2,8 +2,9 @@
 // run's data, adds a meaning vector to each new item (for AI search), and
 // writes the result to data/:
 //   data/index.json          feeds + light item list (what the page loads first)
-//   data/content.json        full article HTML for every feed, in one file, so the
-//                            server can't tell which feeds a reader opens
+//   data/days/<date>.json    full article HTML, one file per day the articles came out
+//                            (any feed), so the server can't tell which feeds a reader
+//                            opens, and a new run only changes the newest days' files
 //   data/vectors.json        one int8 vector per item, base64 (loaded for AI search)
 //
 // Env: FEEDS_FILE (default feeds.json), DATA_DIR (default data),
@@ -24,11 +25,13 @@ const MODELS = [
 const KEEP_DAYS = 60;          // drop items older than this
 const KEEP_PER_FEED = 150;     // and keep at most this many per feed
 const MAX_CONTENT = 40000;     // characters of article HTML kept per item
-const MAX_CONTENT_TOTAL = 25_000_000; // content.json budget; the oldest articles lose their full text first
+const MAX_CONTENT_TOTAL = 25_000_000; // full-text budget across days/; the oldest articles lose their full text first
 const TIMEOUT_MS = 20000;
 const CONCURRENCY = 8;
 
 const sha = (s, n = 12) => createHash('sha1').update(s).digest('hex').slice(0, n);
+/** The day (UTC) an item came out: which days/ file holds its full text. The page uses the same rule. */
+export const dayOf = (t) => new Date(t).toISOString().slice(0, 10);
 const now = Date.now();
 
 async function readJSON(file, fallback) {
@@ -325,7 +328,10 @@ async function main() {
   // so an old undated item doesn't come back as "new" after it ages out.
   const seen = await readJSON(path.join(DATA_DIR, 'seen.json'), {});
   const content = {}; // feedId -> {itemId: html}
+  // The previous run's full text: per-day files, or the single content.json older runs wrote.
   const prevContent = await readJSON(path.join(DATA_DIR, 'content.json'), {});
+  const prevIndex = await readJSON(path.join(DATA_DIR, 'index.json'), {});
+  for (const day of Object.keys(prevIndex.content || {})) Object.assign(prevContent, await readJSON(path.join(DATA_DIR, 'days', `${day}.json`), {}));
   for (const f of wanted) {
     const id = sha(f.url, 8);
     // Older runs kept one file per feed.
@@ -441,15 +447,25 @@ async function main() {
 
   await mkdir(DATA_DIR, { recursive: true });
   // Newest first, until the budget is used up; older articles show their summary instead.
-  const allContent = {};
+  const days = {}; // 'YYYY-MM-DD' -> {itemId: html}
   let budget = MAX_CONTENT_TOTAL;
   for (const it of items) {
     const html = content[it.f]?.[it.id] ?? prevContent[it.id];
     if (!html || html.length > budget) continue;
-    allContent[it.id] = html;
+    (days[dayOf(it.d)] ??= {})[it.id] = html;
     budget -= html.length;
   }
-  await writeFile(path.join(DATA_DIR, 'content.json'), JSON.stringify(allContent));
+  // index.json lists each day's file with a hash of what's in it, so the page asks
+  // for the same address (and the browser reuses its copy) until that day changes.
+  const contentIndex = {};
+  await rm(path.join(DATA_DIR, 'days'), { recursive: true, force: true });
+  await mkdir(path.join(DATA_DIR, 'days'), { recursive: true });
+  for (const day of Object.keys(days).sort()) {
+    const body = JSON.stringify(days[day]);
+    contentIndex[day] = sha(body, 8);
+    await writeFile(path.join(DATA_DIR, 'days', `${day}.json`), body);
+  }
+  await rm(path.join(DATA_DIR, 'content.json'), { force: true });
   await rm(path.join(DATA_DIR, 'content'), { recursive: true, force: true });
   for (const [file, data] of Object.entries(vectorFiles)) await writeFile(path.join(DATA_DIR, file), JSON.stringify(data));
   for (const [k, t] of Object.entries(seen)) if (t < now - 400 * 864e5) delete seen[k];
@@ -458,6 +474,7 @@ async function main() {
     updated: now,
     feeds: feeds.map((x) => x.feed),
     items,
+    content: contentIndex,
   }));
   const failed = feeds.filter((x) => x.feed.error).length;
   console.log(`\n${items.length} items from ${feeds.length - failed}/${feeds.length} feeds`);

@@ -34,6 +34,8 @@ const LATIN_ONLY = /^[\u0000-ɏḀ-ỿ -⁯₠-⃏←-⯿️\u{1f000}-\u{1faff
 /** The language of a piece of text ('' if it can't tell), with the feed's declared language as a hint. */
 export function detectLang(text, feedLang = '') {
   const hint = (feedLang || '').toLowerCase().slice(0, 2);
+  // Web addresses and link-post labels ("Article URL: … Points: 5") aren't words of any language.
+  text = String(text).replace(/https?:\/\/\S+/g, ' ').replace(/\b(Article URL|Comments URL|Points|# Comments):/g, ' ');
   if (!LATIN_ONLY.test(text)) {
     // Count letters per script in one pass.
     const counts = {};
