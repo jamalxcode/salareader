@@ -18,6 +18,7 @@ node --test tests/unit/*.test.mjs   # unit tests (catalog dead-or-alive rules in
 cd tests/browser && npm ci && npx playwright install chromium
 node run.mjs                        # all browser tests (in tests/browser)
 node run.mjs t16 t39                # selected cases
+# dates/times: fmtTime/fullTime/hourIn in app.js (Settings time zone, 24-hour default)
 
 SITE=https://reader.sala.company node tests/site-check.mjs   # live-site check (needs playwright installed)
 node scripts/check-directory.mjs    # checks every directory.json feed through the relay
@@ -57,4 +58,4 @@ There is no lint script. `fetch.mjs` also honors `FEEDS_FILE`, `DATA_DIR`, `MODE
 - The relay must never become a general proxy (only feeds, feed links, or article text JSON).
 - Multilingual content (Arabic, Persian, Russian, Armenian, etc.) is expected in feeds; the multilingual model is optional in Settings.
 - Desktop-first but phones are supported (sidebar behind the menu button, swipe gestures); browser tests cover phone layout and axe-core accessibility.
-- When adding a browser test, add a `cases/tNN.cjs` and its expected output in `tests/browser/tests.json`.
+- When adding a browser test, add a `cases/tNN.cjs` and its expected output in `tests/browser/tests.json`. Pages in the browser tests run on a clock that starts at 2 Nov 2026 (`tests/browser/clock.cjs`, loaded by `run.mjs`), so the fixtures' fixed dates don't age out; pick a free case number (`ls cases`).

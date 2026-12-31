@@ -393,13 +393,48 @@ const strip = (html) => { if (!/[<&]/.test(html)) return String(html ?? '').repl
 
 const agoText = (t) => (ago(t) === 'just now' ? 'just now' : `${ago(t)} ago`);
 
+/*
+ * Dates and times: in the time zone chosen in Settings (the device's own by default),
+ * on a 24-hour clock unless 12-hour is chosen.
+ */
+const timeZone = () => (S.settings.timeZone && S.settings.timeZone !== 'auto' ? S.settings.timeZone : undefined);
+function fmtTime(t, opts = {}) {
+  const o = { ...opts, timeZone: timeZone() };
+  if (o.hour || o.timeStyle) o.hourCycle = S.settings.clock12 ? 'h12' : 'h23';
+  try { return new Date(t).toLocaleString(undefined, o); } catch { delete o.timeZone; return new Date(t).toLocaleString(undefined, o); }
+}
+/** "Dec 30, 2026, 16:07" */
+const fullTime = (t) => fmtTime(t, { dateStyle: 'medium', timeStyle: 'short' });
+/** The hour of the day (0–23) in that time zone. */
+function hourIn(t = Date.now()) {
+  try { return +new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: timeZone() }).format(t) % 24; } catch { return new Date(t).getHours(); }
+}
+/** An hour of the day as text: "07:00", or "7 AM" on a 12-hour clock. */
+const hourText = (h) => (S.settings.clock12 ? `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}` : `${String(h).padStart(2, '0')}:00`);
+
+/** Settings → Look: the time zone list (this device's first, then Kuwait and UTC, then every zone) and the clock. */
+function renderTimeSettings() {
+  const sel = $('#tzSel');
+  const device = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; } })();
+  const offset = (tz) => { try { return new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' }).formatToParts(Date.now()).find((x) => x.type === 'timeZoneName')?.value || ''; } catch { return ''; } };
+  let zones = [];
+  try { zones = Intl.supportedValuesOf('timeZone'); } catch { /* older browser: the short list only */ }
+  const pick = S.settings.timeZone || 'auto';
+  const opt = (v, label) => `<option value="${esc(v)}"${v === pick ? ' selected' : ''}>${esc(label)}</option>`;
+  sel.innerHTML = opt('auto', `This device's time zone${device ? ` (${device.replace(/_/g, ' ')}, ${offset(device)})` : ''}`)
+    + opt('Asia/Kuwait', `Kuwait (${offset('Asia/Kuwait')})`) + opt('UTC', 'UTC')
+    + `<optgroup label="All time zones">${zones.filter((z) => z !== 'Asia/Kuwait' && z !== 'UTC').map((z) => opt(z, `${z.replace(/_/g, ' ')} (${offset(z)})`)).join('')}</optgroup>`;
+  if (pick !== 'auto' && !sel.value) sel.insertAdjacentHTML('beforeend', opt(pick, pick));
+  $('#clockSel').value = S.settings.clock12 ? '12' : '24';
+}
+
 function ago(t) {
   const s = (Date.now() - t) / 1000;
   if (s < 60) return 'just now';
   if (s < 3600) return `${Math.round(s / 60)} min`;
   if (s < 86400) return `${Math.round(s / 3600)} h`;
   if (s < 86400 * 7) return `${Math.round(s / 86400)} d`;
-  return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return fmtTime(t, { month: 'short', day: 'numeric' });
 }
 
 let toastTimer;
@@ -1995,7 +2030,7 @@ function headerSub() {
     const f = S.feedById.get(v.id);
     if (f?.retired) return `📦 Retired: ${f.retiredWhy || 'dead'}, so it's no longer fetched. ${f.error || ''}`;
     if (f?.error) return `⚠ ${healthNote(f)}`;
-    if (f && quietSince(f)) return `${unread} unread · 💤 Quiet: ${quietSince(f) === -1 ? 'nothing posted yet' : `last post on ${new Date(quietSince(f)).toLocaleDateString(undefined, { dateStyle: 'medium' })}`}. It still works, so it stays.`;
+    if (f && quietSince(f)) return `${unread} unread · 💤 Quiet: ${quietSince(f) === -1 ? 'nothing posted yet' : `last post on ${fmtTime(quietSince(f), { dateStyle: 'medium' })}`}. It still works, so it stays.`;
     if (f?.fetchUrl && !f.error) return `${unread} unread · This feed moved; it's now read from ${host(f.fetchUrl)}.`;
     if (f?.via) return `${unread} unread · Google News can't be read through the relay, so this search comes from ${f.via}.`;
   }
@@ -2061,7 +2096,7 @@ function entryHTML(it, idx) {
       <span class="src">${avatar(f)}${esc(f?.title || '')}</span>
       <button type="button" class="line" data-act="toggle" aria-expanded="${expanded}"><span class="t">${esc(it.t)}</span><span class="snip"> – ${esc(it.s)}</span></button>
       ${score != null && score < 0.99 ? `<span class="match" title="How closely this matches">${Math.round(Math.min(score, 1) * 100)}%</span>` : ''}
-      <time datetime="${new Date(it.d).toISOString()}" title="${esc(new Date(it.d).toLocaleString())}">${ago(it.d)}</time>
+      <time datetime="${new Date(it.d).toISOString()}" title="${esc(fullTime(it.d))}">${ago(it.d)}</time>
     </div>
     ${expanded ? `<div class="body">${bodyHTML(it)}</div>` : ''}
   </article>`;
@@ -2072,7 +2107,7 @@ function bodyHTML(it) {
   const star = !!S.starred[it.id];
   return `
     <h2><a href="${esc(safeUrl(it.l) || '#')}" target="_blank" rel="noopener noreferrer">${esc(it.t)} <span class="ext">↗</span></a></h2>
-    <p class="meta">from <a href="#/feed/${esc(it.f)}">${esc(f?.title || 'a feed')}</a>${it.a ? ` by ${esc(it.a)}` : ''} · ${esc(new Date(it.d).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}</p>
+    <p class="meta">from <a href="#/feed/${esc(it.f)}">${esc(f?.title || 'a feed')}</a>${it.a ? ` by ${esc(it.a)}` : ''} · ${esc(fmtTime(it.d, { dateStyle: 'medium', timeStyle: 'short' }))}</p>
     <div class="content" data-content><p class="loading">${esc(it.s || '')}</p></div>
     <div class="actions">
       <button data-act="star" class="${star ? 'on' : ''}">${star ? '★ Starred' : '☆ Star'}</button>
@@ -2166,7 +2201,7 @@ function deviceNoteHTML(card) {
 }
 
 function greeting() {
-  const h = new Date().getHours();
+  const h = hourIn();
   return h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
 }
 
@@ -2372,7 +2407,7 @@ function renderHealth() {
     ${group('🚫 Blocked by the site', 'The site exists but refuses feed readers right now. Left alone and tried again; retired only after a month of never being readable.', byKind('blocked'), healthNote)}
     ${group('🔌 Waiting for the relay', "The relay was busy or unreachable. Not the feeds' fault; they're tried again within the hour.", byKind('relay'), healthNote)}
     ${group('📦 Retired as dead', 'No longer fetched. Open <a href="#/folder/' + RETIRED + '">Retired feeds</a> to keep trying any of them, or unsubscribe.', retired, (f) => `${f.retiredWhy ? f.retiredWhy[0].toUpperCase() + f.retiredWhy.slice(1) : 'Dead'}: ${f.error || ''}`)}
-    ${group('💤 Quiet but working', `They still answer, but nothing new in ${QUIET_DAYS}+ days. Left alone; they're checked daily.`, quiet, (f) => (quietSince(f) === -1 ? 'Nothing posted yet' : `Last post on ${new Date(quietSince(f)).toLocaleDateString(undefined, { dateStyle: 'medium' })}`))}
+    ${group('💤 Quiet but working', `They still answer, but nothing new in ${QUIET_DAYS}+ days. Left alone; they're checked daily.`, quiet, (f) => (quietSince(f) === -1 ? 'Nothing posted yet' : `Last post on ${fmtTime(quietSince(f), { dateStyle: 'medium' })}`))}
     ${!trouble.length && !retired.length && !quiet.length ? '<div class="empty"><p class="big">✅</p><p>Every feed works.</p></div>' : ''}
   </section>`;
 }
@@ -2397,7 +2432,7 @@ function renderRetired() {
     ? `<p class="hint retired-intro">These feeds are dead: their address is gone (404/410) or no longer a feed, or they haven't worked for a month. They're no longer fetched. Keep trying the ones you want back; unsubscribe from the rest. <a href="#/health">🩺 Feed health</a></p>
        <ul class="retired-list">${list.map((f) => `<li data-feed="${esc(f.id)}">
          <div class="r-main">${avatar(f)}<a href="#/feed/${esc(f.id)}" class="r-title">${esc(f.title)}</a>
-           <span class="muted r-why">${f.retiredWhy ? `<b>${esc(f.retiredWhy[0].toUpperCase() + f.retiredWhy.slice(1))}</b>${f.failSince ? ` since ${esc(new Date(f.failSince).toLocaleDateString())}` : ''}: ` : ''}${esc(f.error || '')}</span><span class="muted r-addr">${esc(f.url)}</span></div>
+           <span class="muted r-why">${f.retiredWhy ? `<b>${esc(f.retiredWhy[0].toUpperCase() + f.retiredWhy.slice(1))}</b>${f.failSince ? ` since ${esc(fmtTime(f.failSince, { dateStyle: 'medium' }))}` : ''}: ` : ''}${esc(f.error || '')}</span><span class="muted r-addr">${esc(f.url)}</span></div>
          <div class="r-actions">${f.own ? `<button data-act="keepfeed" data-id="${esc(f.id)}">↻ Keep trying</button>` : '<span class="muted">Shared catalog feed: checked again weekly</span>'}<button data-act="unsubone" data-id="${esc(f.id)}" class="ghost danger">Unsubscribe</button></div></li>`).join('')}</ul>`
     : `<div class="empty"><p class="big">📦</p><p>No retired feeds.</p></div>`;
 }
@@ -3081,7 +3116,7 @@ async function toggleInvFollow(inv, what) {
 }
 
 function exportInv(inv) {
-  const lines = [`# ${inv.name}`, '', `Investigation of “${inv.query}”, started ${new Date(inv.created).toLocaleString()}. Exported from Sala Reader ${new Date().toLocaleString()}.`, ''];
+  const lines = [`# ${inv.name}`, '', `Investigation of “${inv.query}”, started ${fullTime(inv.created)}. Exported from Sala Reader ${fullTime(Date.now())}.`, ''];
   for (const m of inv.thread) {
     if (m.role === 'user') { lines.push(`## ${m.label || m.text}`, ''); continue; }
     lines.push(m.text, '');
@@ -3089,7 +3124,7 @@ function exportInv(inv) {
     const cited = [...new Set([...m.text.matchAll(/\[(\d+)\]/g)].map((x) => +x[1]))].sort((x, y) => x - y);
     const src = [...cited.map((n) => arts[n - 1] && `[${n}] ${arts[n - 1].t}: ${arts[n - 1].l}`).filter(Boolean), ...(m.links || []).map((l) => `- ${l.title || linkLabel(l.url)}: ${l.url}`)];
     if (src.length) lines.push('Sources:', ...src, '');
-    if (m.by) lines.push(`_${m.by}, ${new Date(m.at).toLocaleString()}_`, '');
+    if (m.by) lines.push(`_${m.by}, ${fullTime(m.at)}_`, '');
   }
   download(`${inv.name.replace(/[^\p{L}\p{N} _-]+/gu, '').trim().slice(0, 60) || 'investigation'}.md`, lines.join('\n'), 'text/markdown');
 }
@@ -3162,7 +3197,7 @@ function noteOpened(it) {
   bump('opened');
   S.stats.feedsRead ??= {};
   S.stats.feedsRead[it.f] = (S.stats.feedsRead[it.f] || 0) + 1;
-  const h = new Date().getHours();
+  const h = hourIn();
   if (h < 5) bump('owl'); else if (h < 7) bump('bird');
   const lang = detectLang(`${it.t} ${it.s || ''}`, S.feedById.get(it.f)?.lang || '');
   if (lang) { S.stats.langs ??= {}; S.stats.langs[lang] = (S.stats.langs[lang] || 0) + 1; }
@@ -3235,7 +3270,7 @@ function storyHTML(st) {
   const feeds = [...new Set(st.items.map((i) => i.f))];
   const unread = storyUnread(st);
   const lead = st.lead;
-  const dt = (t) => new Date(t).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  const dt = (t) => fmtTime(t, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
   return `<details class="story${unread ? '' : ' read'}" data-story="${esc(st.id)}"><summary>
       ${safeUrl(lead.i) ? `<img src="${esc(safeUrl(lead.i))}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
       <span class="story-main"><span class="story-t">${esc(lead.t)}</span>
@@ -3473,7 +3508,7 @@ function renderHighlights() {
   $('#list').innerHTML = recs.length
     ? `<div class="hl-list">${recs.map(([id, r]) => `<section class="hl-art">
         <h2>${S.byId.has(id) || S.starred[id] ? `<a href="#" data-open="${esc(id)}">${esc(r.t)}</a>` : `<a href="${esc(safeUrl(r.l) || '#')}" target="_blank" rel="noopener noreferrer">${esc(r.t)} ↗</a>`}</h2>
-        <p class="muted">${esc(r.f)}${r.d ? ` · ${esc(new Date(r.d).toLocaleDateString(undefined, { dateStyle: 'medium' }))}` : ''}</p>
+        <p class="muted">${esc(r.f)}${r.d ? ` · ${esc(fmtTime(r.d, { dateStyle: 'medium' }))}` : ''}</p>
         ${r.list.map((h, i) => `<blockquote class="hl-q"><p><mark class="hl">${esc(h.x)}</mark></p>${h.n ? `<p class="hl-note">📝 ${esc(h.n)}</p>` : ''}<p class="hl-actions"><button class="linkish" data-act="hlnote" data-id="${esc(id)}" data-i="${i}">${h.n ? '✎ Edit note' : '📝 Add a note'}</button> · <button class="linkish" data-act="hldel" data-id="${esc(id)}" data-i="${i}">Delete</button></p></blockquote>`).join('')}
       </section>`).join('')}</div>`
     : `<div class="empty"><p class="big">🖍</p><p>Select text in any article to highlight it or add a note. Everything you save shows up here, and in your backups.</p></div>`;
@@ -3481,9 +3516,9 @@ function renderHighlights() {
 
 function exportHighlights() {
   const recs = Object.values(S.highlights).filter((r) => r.list?.length).sort((a, b) => (b.at || 0) - (a.at || 0));
-  let md = `# Highlights from Sala Reader\n\n_Exported ${new Date().toLocaleString()}_\n\n`;
+  let md = `# Highlights from Sala Reader\n\n_Exported ${fullTime(Date.now())}_\n\n`;
   for (const r of recs) {
-    md += `## [${r.t.replace(/[[\]]/g, '')}](${safeUrl(r.l) || ''})\n\n_${r.f}${r.d ? ` · ${new Date(r.d).toLocaleDateString()}` : ''}_\n\n`;
+    md += `## [${r.t.replace(/[[\]]/g, '')}](${safeUrl(r.l) || ''})\n\n_${r.f}${r.d ? ` · ${fmtTime(r.d, { dateStyle: 'medium' })}` : ''}_\n\n`;
     for (const h of r.list) md += `> ${h.x.replace(/\n/g, '\n> ')}\n\n${h.n ? `${h.n}\n\n` : ''}`;
   }
   download(`salareader-highlights-${today()}.md`, md, 'text/markdown');
@@ -3634,7 +3669,7 @@ function recapData() {
   const readN = Object.values(S.read).filter((t) => within(t, start, end)).length;
   const days = Array.from({ length: 7 }, (_, k) => {
     const a = start + k * 864e5;
-    return { label: new Date(a + 6 * 36e5).toLocaleDateString(undefined, { weekday: 'short' }), n: opens.filter((e) => within(e[0], a, a + 864e5)).length };
+    return { label: fmtTime(a + 6 * 36e5, { weekday: 'short' }), n: opens.filter((e) => within(e[0], a, a + 864e5)).length };
   });
   const tally = (keys) => { const m = new Map(); for (const k of keys) if (k) m.set(k, (m.get(k) || 0) + 1); return [...m].sort((a, b) => b[1] - a[1]); };
   const feeds = tally(opens.map((e) => e[2])).map(([f, n]) => [S.feedById.get(f)?.title || 'A feed you left', n]);
@@ -3648,8 +3683,8 @@ function recapData() {
     if (!fm) { const f = S.feedById.get(it.f); fm = { lang: f?.lang || '', folders: f ? feedFolders(f) : [] }; fmOf.set(it.f, fm); }
     for (const id of classify(it, fm)) { if (id.startsWith('topic:')) topics.push(id); else if (id.startsWith('lang:')) langs.push(id); }
   }
-  const hours = tally(opens.map((e) => String(new Date(e[0]).getHours())));
-  const fmt = (t, o) => new Date(t).toLocaleDateString(undefined, o);
+  const hours = tally(opens.map((e) => String(hourIn(e[0]))));
+  const fmt = (t, o) => fmtTime(t, o);
   return {
     start, end,
     range: `${fmt(start, { month: 'short', day: 'numeric' })} – ${fmt(end - 1, { month: 'short', day: 'numeric', year: 'numeric' })}`,
@@ -3669,7 +3704,7 @@ function renderRecap() {
   const r = recapData();
   const max = Math.max(1, ...r.days.map((d) => d.n));
   const change = r.prevOpens ? Math.round(((r.opened - r.prevOpens) / r.prevOpens) * 100) : null;
-  const hourText = r.hour == null ? '' : new Date(2000, 0, 1, r.hour).toLocaleTimeString(undefined, { hour: 'numeric' });
+  const mostHour = r.hour == null ? '' : hourText(r.hour);
   const earned = BADGES.filter((b) => S.badges[b.id]).length;
   $('#list').innerHTML = `<section class="recap">
     <div class="recap-hero">
@@ -3683,11 +3718,11 @@ function renderRecap() {
       <div class="recap-tile"><h3>This week</h3><ul class="plain">
         <li>🔥 ${r.streak}-day streak</li>
         ${r.langs.length ? `<li>🌐 ${r.langs.map(([i]) => esc(i.name)).join(', ')}</li>` : ''}
-        ${hourText ? `<li>🕐 You read most around ${esc(hourText)}</li>` : ''}
+        ${mostHour ? `<li>🕐 You read most around ${esc(mostHour)}</li>` : ''}
         <li>⭐ ${r.stars} starred · 🖍 ${r.highlights} highlights · ⚡ ${r.swipes} swipes</li></ul></div>
     </div>
     <h2 class="home-h">🏅 Achievements <span class="muted">${earned} of ${BADGES.length}</span></h2>
-    <ul class="badges">${BADGES.map((b) => `<li class="${S.badges[b.id] ? 'on' : 'off'}" title="${esc(b.desc)}"><span class="b-ico" aria-hidden="true">${S.badges[b.id] ? b.icon : '🔒'}</span><span><b>${esc(b.name)}</b><span class="muted">${esc(b.desc)}${S.badges[b.id] ? ` · ${esc(new Date(S.badges[b.id]).toLocaleDateString(undefined, { dateStyle: 'medium' }))}` : ''}</span></span></li>`).join('')}</ul>
+    <ul class="badges">${BADGES.map((b) => `<li class="${S.badges[b.id] ? 'on' : 'off'}" title="${esc(b.desc)}"><span class="b-ico" aria-hidden="true">${S.badges[b.id] ? b.icon : '🔒'}</span><span><b>${esc(b.name)}</b><span class="muted">${esc(b.desc)}${S.badges[b.id] ? ` · ${esc(fmtTime(S.badges[b.id], { dateStyle: 'medium' }))}` : ''}</span></span></li>`).join('')}</ul>
   </section>`;
 }
 
@@ -3746,11 +3781,12 @@ function openSettings() {
   const d = $('#settingsDialog');
   S.settingsAtOpen = { threshold: S.settings.threshold, relayMode: S.settings.relayMode, aiModel: modelKey() };
   $('#themeSel').value = S.settings.theme;
+  renderTimeSettings();
   renderAISettings();
   $('#thresholdRange').value = S.settings.threshold;
   $('#aiModelSel').value = modelKey();
   $('#thresholdVal').textContent = `(${Math.round(S.settings.threshold * 100)}%)`;
-  $('#updatesInfo').innerHTML = `The starter catalog is refreshed on GitHub whenever cron-job.org calls it. ${S.index.updated ? `Last update: <b>${esc(new Date(S.index.updated).toLocaleString())}</b> (${agoText(S.index.updated)}).` : 'No update has run yet.'} Your own feeds are fetched by this page: when you open it, and again about every 25 minutes while it's open. Requests to the relay are paced to its limit of 60 a minute, so a big import takes a few minutes; articles appear as each feed arrives.`;
+  $('#updatesInfo').innerHTML = `The starter catalog is refreshed on GitHub whenever cron-job.org calls it. ${S.index.updated ? `Last update: <b>${esc(fullTime(S.index.updated))}</b> (${agoText(S.index.updated)}).` : 'No update has run yet.'} Your own feeds are fetched by this page: when you open it, and again about every 25 minutes while it's open. Requests to the relay are paced to its limit of 60 a minute, so a big import takes a few minutes; articles appear as each feed arrives.`;
   for (const r of document.querySelectorAll('input[name="relayMode"]')) r.checked = r.value === S.settings.relayMode;
   $('#ownRelay').hidden = S.settings.relayMode !== 'own';
   $('#relayInput').value = S.settings.relay;
@@ -3850,7 +3886,7 @@ async function importBackup(file) {
     || (d.subs || []).some((s) => !isObj(s) || typeof s.url !== 'string' || typeof s.id !== 'string');
   if (bad) throw new Error("That file isn't a Sala Reader backup, or it's damaged.");
   const n = d.subs?.length ?? 0;
-  if (!confirm(`Replace everything on this device with the backup from ${new Date(backup.exported).toLocaleString()} (${n} subscription${n === 1 ? '' : 's'})?`)) return false;
+  if (!confirm(`Replace everything on this device with the backup from ${fullTime(backup.exported)} (${n} subscription${n === 1 ? '' : 's'})?`)) return false;
   const keepKeys = S.settings.keys;
   const keepRelayToken = S.settings.relayToken;
   stopRefresh = true; // a feed refresh still running must not write old data back
@@ -4282,6 +4318,8 @@ function wire() {
 
   // Settings
   $('#themeSel').addEventListener('change', (e) => { S.settings.theme = e.target.value; saveSettings(); applyTheme(); });
+  $('#tzSel').addEventListener('change', (e) => { S.settings.timeZone = e.target.value; saveSettings(); render(); });
+  $('#clockSel').addEventListener('change', (e) => { S.settings.clock12 = e.target.value === '12'; saveSettings(); render(); });
   $('#providerSel').addEventListener('change', (e) => { S.settings.aiProvider = e.target.value; saveSettings(); renderAISettings(); });
   $('#keyInput').addEventListener('change', (e) => {
     const { p } = ai();

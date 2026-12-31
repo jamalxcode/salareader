@@ -76,7 +76,7 @@ async function startServers() {
 function runCase(file) {
   return new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn(process.execPath, [path.join(HERE, 'cases', file), WORK], { cwd: HERE, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['-r', path.join(HERE, 'clock.cjs'), path.join(HERE, 'cases', file), WORK], { cwd: HERE, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });

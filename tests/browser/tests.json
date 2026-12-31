@@ -357,5 +357,15 @@
       "recap image: salareader-week-.*\\.png",
       "brief closed by Esc: true"
     ]
+  },
+  "t47.cjs": {
+    "name": "Dates and times: 24-hour, in the chosen time zone (e.g. Kuwait)",
+    "expect": [
+      "device zone, 24-hour: \\w{3} \\d{1,2}, \\d{4}, ([01]\\d|2[0-3]):\\d\\d$",
+      "Kuwait, 24-hour: \\w{3} \\d{1,2}, \\d{4}, ([01]\\d|2[0-3]):\\d\\d$",
+      "Kuwait, 12-hour: .*\\d{1,2}:\\d\\d [AP]M$",
+      "\\\"This device's time zone \\(Europe/London, GMT\\+0\\)\\\"",
+      "'Kuwait \\(GMT\\+3\\)'"
+    ]
   }
 }
