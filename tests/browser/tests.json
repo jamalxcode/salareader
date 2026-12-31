@@ -367,5 +367,24 @@
       "\\\"This device's time zone \\(Europe/London, GMT\\+0\\)\\\"",
       "'Kuwait \\(GMT\\+3\\)'"
     ]
+  },
+  "t48.cjs": {
+    "name": "Translate, reading time, paywall marks, ⋯ More, morning brief",
+    "expect": [
+      "no key: no morning card: true",
+      "translate into \\(default\\): English",
+      "morning card: ✕(☀️ Your morning brief|📰 Your brief for today)",
+      "brief: .*A busy night\\..* \\| cites: 2",
+      "kept for the day \\(no new request\\): true",
+      "hidden for today: true",
+      "visible actions: \\[\\s*'☆ Star',\\s*'(● Mark read|◌ Keep unread)',\\s*'Open original ↗',\\s*'📄 Full article',\\s*'🌐 Translate',\\s*'✨ Summarize'\\s*\\]",
+      "assistant translation: English text 1 ↗ \\| 🌐 Translated from Arabic into English by DeepSeek\\.",
+      "browser translator: \\(en\\) .* \\| 🌐 Translated from Arabic into English by this browser, on this device\\.",
+      "original back: true",
+      "list marks: Often behind a paywall \\| 5 min",
+      "meta: .*5 min read · 🔒 often paywalled \\| translate shown: false",
+      "more menu opens: true",
+      "AI requests: \\[ 'brief', 'translate' \\]"
+    ]
   }
 }

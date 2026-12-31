@@ -936,3 +936,23 @@ dialog.triage[open] { display: flex; flex-direction: column; }
 }
 .tri-hint[hidden] { display: none; }
 .brief-close { position: absolute; top: 6px; right: 6px; width: 32px; height: 32px; }
+
+/* Articles: fewer buttons, the rest under ⋯ More. */
+.actions details.more-menu > summary { --h-bg: var(--bg-2); --h-fg: var(--text); background: var(--h-bg); color: var(--h-fg); padding: 5px 11px; font-size: 13.5px; border-color: transparent; }
+.actions .more-menu .menu-list { top: auto; bottom: calc(100% + 4px); }
+.actions .more-menu .menu-list button { color: var(--text); background: transparent; font-size: 13.5px; }
+[data-act="translate"] { --h-bg: var(--c-indigo-bg); --h-fg: var(--c-indigo-fg); }
+.translated-note { margin: 0 0 10px; font: 13px/1.4 var(--font); color: var(--text-2); }
+
+/* Reading time and paywall marks. */
+.entry .rt, .entry .pw { flex: none; font-size: 12px; color: var(--text-3); }
+.entry .rt { min-width: 38px; text-align: right; }
+.entry.read .rt { color: var(--read); }
+.body .meta .paywall { white-space: nowrap; }
+
+/* ☀️ Morning brief on Home. */
+.morning { position: relative; margin: 14px 0 4px; padding: 6px 48px 10px 18px; max-width: 760px; border-radius: var(--radius); background: var(--ai-soft); border: 1px solid color-mix(in srgb, var(--ai) 25%, transparent); }
+.morning .home-h { margin-top: 10px; }
+.morning-body p { margin: 6px 0; }
+.morning-body ul { margin: 6px 0; padding-left: 20px; }
+.inline-check { display: inline-flex; align-items: center; gap: 6px; margin: 0 0 0 8px; font-size: 13px; color: var(--text-2); }

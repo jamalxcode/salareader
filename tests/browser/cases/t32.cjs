@@ -8,7 +8,7 @@ const T = process.argv[2];
     const p = await ctx.newPage(); p.on('pageerror', (e) => errs.push(e.message));
     await p.goto('http://localhost:8770/?debug#/smart/topic%3Aai'); await p.waitForSelector('article.entry');
     await p.click('article.entry .line'); await p.waitForSelector('.body .actions');
-    await p.click('.body [data-act="digdeeper"]'); await p.waitForSelector('.inv-head'); await p.waitForTimeout(300);
+    await p.click('.body .more-menu summary'); await p.click('.body [data-act="digdeeper"]'); await p.waitForSelector('.inv-head'); await p.waitForTimeout(300);
     const m = await p.evaluate(() => { const r = (s) => document.querySelector(s)?.getBoundingClientRect(); return { main: Math.round(r('main').width), side: getComputedStyle(document.querySelector('#sidebar')).position, panel: Math.round(r('#invPanel').width), text: Math.round(r('.body .content').width) }; });
     console.log(w, 'px window:', m, '| main share', Math.round(m.main / w * 100) + '%', '| overflow', await p.evaluate(() => document.documentElement.scrollWidth - innerWidth));
     await p.screenshot({ path: `${T}/shot-stage-${w}.png` });

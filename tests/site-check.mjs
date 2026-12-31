@@ -85,7 +85,7 @@ await step('More like this', async () => {
   await page.goto(SITE + '/?debug#/all');
   await page.waitForSelector('article.entry');
   await page.click('article.entry .row');
-  await page.waitForSelector('.body [data-act="related"]');
+  await page.waitForSelector('.body .more-menu summary'); await page.click('.body .more-menu summary');
   await page.click('.body [data-act="related"]');
   await page.waitForFunction(() => { const r = document.querySelector('.body .related'); return r && !r.querySelector('.loading'); }, null, { timeout: 120000 });
   const t = await page.$eval('.body .related', (e) => e.textContent.trim());

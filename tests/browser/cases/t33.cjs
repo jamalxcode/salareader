@@ -7,7 +7,7 @@ const T = process.argv[2];
   const p = await ctx.newPage(); p.on('pageerror', (e) => errs.push(e.message));
   await p.goto('http://localhost:8770/?debug#/smart/topic%3Aai'); await p.waitForSelector('article.entry');
   await p.click('article.entry .line'); await p.waitForSelector('.body .actions');
-  await p.click('.body [data-act="digdeeper"]'); await p.waitForSelector('.inv-head'); await p.waitForTimeout(300);
+  await p.click('.body .more-menu summary'); await p.click('.body [data-act="digdeeper"]'); await p.waitForSelector('.inv-head'); await p.waitForTimeout(300);
   const m = () => p.evaluate(() => { const r = (s) => Math.round(document.querySelector(s).getBoundingClientRect().width); return { main: r('main'), panel: r('#invPanel'), text: document.querySelector('.body .content') ? r('.body .content') : '-', overflow: document.documentElement.scrollWidth - innerWidth }; });
   console.log('start', await m());
   const box = await p.locator('#invResizer').boundingBox(); console.log('handle', box);

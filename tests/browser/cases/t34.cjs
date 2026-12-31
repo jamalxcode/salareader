@@ -13,7 +13,7 @@ const T = process.argv[2];
   await drag('#navResizer', -200); console.log('nav -200 (min 180)', await m());
   await drag('#navResizer', 600); console.log('nav far right (cap 440)', await m());
   await p.click('article.entry .line'); await p.waitForSelector('.body .actions');
-  await p.click('.body [data-act="digdeeper"]'); await p.waitForSelector('.inv-head'); await p.waitForTimeout(300);
+  await p.click('.body .more-menu summary'); await p.click('.body [data-act="digdeeper"]'); await p.waitForSelector('.inv-head'); await p.waitForTimeout(300);
   console.log('inv open', await m());
   await drag('#invResizer', -800); console.log('inv max with wide nav', await m());
   await p.screenshot({ path: `${T}/shot-resize2.png` });

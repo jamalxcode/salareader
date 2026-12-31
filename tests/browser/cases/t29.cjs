@@ -28,7 +28,7 @@ const T = process.argv[2];
       await p.screenshot({ path: `${T}/shot-t29-fail.png` });
       throw new Error('article did not open');
     }
-    await p.click('.body [data-act="related"]'); await p.waitForTimeout(800);
+    await p.click('.body .more-menu summary'); await p.click('.body [data-act="related"]'); await p.waitForTimeout(800);
     await p.screenshot({ path: `${T}/shot-color-${scheme}.png` });
     // axe on this view
     await p.addScriptTag({ path: T + '/pw/node_modules/axe-core/axe.min.js' }).catch(() => {});
